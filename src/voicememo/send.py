@@ -50,9 +50,16 @@ def plan(cfg: C.Config, sel: ops.Selection) -> list[memos.Recording]:
     return [r for r in ops.select(recs, sel, zone) if r.duration >= cfg.min_seconds]
 
 
+def _session() -> requests.Session:
+    """不走环境变量里的代理：服务在内网（Tailscale）里，本机的代理软件转发大文件上传会 502。"""
+    s = requests.Session()
+    s.trust_env = False
+    return s
+
+
 def send_one(url: str, tok: str, path: Path, name: str, title: str, recorded_at: str, source_id: str = "", force: bool = False) -> dict:
-    with open(path, "rb") as f:
-        r = requests.post(
+    with open(path, "rb") as f, _session() as http:
+        r = http.post(
             f"{url}/recordings",
             headers={"Authorization": f"Bearer {tok}"},
             files={"file": (path.name, f)},

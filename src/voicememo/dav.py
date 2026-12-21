@@ -106,12 +106,13 @@ class Dav:
 
     def _request(self, method: str, url: str, **kw) -> requests.Response:
         timeout = kw.pop("timeout", 60)
+        connect = kw.pop("connect_timeout", CONNECT_TIMEOUT)
         last: Exception | None = None
         r = None
         for i, route in enumerate(self.order):
             for _ in range(FIRST_ROUTE_TRIES if i == 0 else 1):
                 try:
-                    r = self.sessions[route].request(method, url, timeout=(CONNECT_TIMEOUT, timeout), **kw)
+                    r = self.sessions[route].request(method, url, timeout=(connect, timeout), **kw)
                     break
                 except RETRY as e:
                     last = e
@@ -175,7 +176,9 @@ class Dav:
                 raise DavError(f"建目录 {cur} 失败：HTTP {r.status_code}")
 
     def put(self, rel: str, data: bytes, content_type: str = "application/octet-stream") -> None:
-        r = self._request("PUT", self._url(rel), data=data, headers={"Content-Type": content_type}, timeout=300)
+        # urllib3 2.x 发请求体时用的是"连接"超时：4 秒对大文件太短，网络一卡就断（2026-12-21 容器里传 5.8 MB 录音时遇到）
+        r = self._request("PUT", self._url(rel), data=data, headers={"Content-Type": content_type},
+                          timeout=600, connect_timeout=60 if len(data) > 1_000_000 else CONNECT_TIMEOUT)
         if r.status_code not in (200, 201, 204):
             raise DavError(f"上传 {rel} 失败：HTTP {r.status_code}")
 

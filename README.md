@@ -120,7 +120,7 @@ nvidia-smi --query-gpu=index,name,uuid --format=csv
 docker run --rm --gpus "device=<那张卡的 UUID>" nvidia/cuda:12.8.1-base-ubuntu24.04 nvidia-smi -L
 ```
 
-3. 把四个模型放进一个目录（`MODELS_DIR`），结构见 `.env.example`。
+3. 把四个模型放进一个目录（`MODELS_DIR`），结构见 `.env.example`；第一次起服务前拷进 Docker 的卷：`docker compose --profile seed run --rm seed-models`（从 Windows 盘直接挂进容器，装一次模型要 69 秒；卷里几秒）。
 4. 起服务：
 
 ```bash

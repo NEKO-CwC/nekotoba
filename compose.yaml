@@ -11,7 +11,8 @@ services:
     ports:
       - "${NEKOTOBA_PORT:-8765}:8765"
     volumes:
-      - ${MODELS_DIR}:/models:ro
+      # 模型放在 Docker 自己的卷里：从 Windows 盘挂进来，装一次模型要 69 秒（卷里几秒）
+      - nekotoba-models:/models:ro
       - nekotoba-data:/data
     deploy:
       resources:
@@ -21,5 +22,16 @@ services:
               device_ids: ["${GPU_UUID}"]
               capabilities: [gpu]
 
+  # 一次性：把 MODELS_DIR 里的模型拷进 nekotoba-models 卷。换模型时再跑一次：
+  #   docker compose --profile seed run --rm seed-models
+  seed-models:
+    image: nekotoba:latest
+    profiles: ["seed"]
+    volumes:
+      - ${MODELS_DIR}:/src:ro
+      - nekotoba-models:/models
+    entrypoint: ["sh", "-c", "cp -a /src/. /models/ && du -sh /models/*"]
+
 volumes:
   nekotoba-data: {}
+  nekotoba-models: {}
