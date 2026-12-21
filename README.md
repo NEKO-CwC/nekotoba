@@ -106,7 +106,9 @@ curl -H "Authorization: Bearer $NEKOTOBA_TOKEN" -F file=@会议.m4a -F title=周
      -F recorded_at=2026-12-21T14:33:00+08:00 http://<服务地址>:8765/recordings
 ```
 
-MCP（`http://<服务地址>:8765/mcp`，streamable HTTP，同样带令牌）：`status`、`transcripts`、`fetch`、`search`、`glossary`、`retranscribe`、`people`。
+MCP（`http://<服务地址>:8765/mcp`，streamable HTTP，同样带令牌；回普通 JSON、不保持会话）：`status`、`transcripts`、`fetch`、`search`、`glossary`、`retranscribe`、`people`。
+
+Mac 上给 Claude Code、Codex 登记的是本机桥接 `voicememo nekotoba-mcp`（stdio），不是这个地址：它把请求原样转给 `/mcp`，令牌每次从钥匙串取，不写进任何 MCP 配置（harness-sync 会把 MCP 配置明文同步到各台电脑）。直接登记 HTTP 地址在开着 Clash TUN 的 Mac 上连不上：走代理时 Clash 的直连绑在物理网卡上，到不了 Tailscale；不走代理时 Claude Code 自带的网络层报 EBADF（2026-12-21）。
 
 ## 部署
 

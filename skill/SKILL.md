@@ -12,7 +12,7 @@ description: 录音转写和按人找话。Mac 上“语音备忘录”的录音
 
 ## 工具
 
-nekotoba 的 MCP（streamable HTTP，地址和令牌在用户的 MCP 配置里，任何一台装了它的电脑都能用）：
+nekotoba 的 MCP（在 Mac 上是本机桥接 `voicememo nekotoba-mcp`：它以 stdio 方式运行，把请求转给服务，令牌从钥匙串取；装了 voicememo 的电脑都能用）：
 
 | 工具 | 做什么 |
 |---|---|
@@ -163,7 +163,8 @@ raw 里的 `.docx` 是听悟时期的原文，用 voicememo 的 `fetch`、`searc
 
 | 报错 | 怎么办 |
 |---|---|
-| 要带令牌（401） | 用户的 MCP 配置或请求里没带对令牌。请用户检查配置；不要让用户把令牌发给你 |
+| 要带令牌（401） | 钥匙串里的令牌不对或没有：请用户在自己的终端里运行 `voicememo send --login` 重新存；不要让用户把令牌发给你 |
+| nekotoba 的工具连不上 | 先看服务：`curl http://<服务地址>:8765/health`。服务正常而工具连不上，多半是本机代理：桥接本身不走代理，检查 config.toml 里的 `nekotoba_url` |
 | `status` 里有 `gpu_error` | 服务看不到显卡或看到的卡不对，不会转写。原样告诉用户 |
 | `status` 里 `dav` 是 false | 服务没接上 WebDAV：结果只在服务本地，词表和人表也不同步。告诉用户去补服务的配置 |
 | 任务 `failed` | 把 `error` 的第一行告诉用户；音频读不了多半是文件坏了或格式不支持 |

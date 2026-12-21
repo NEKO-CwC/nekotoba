@@ -398,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--login", action="store_true", help="把 nekotoba 的令牌存进钥匙串（提示输入，不回显）")
 
     sub.add_parser("mcp", help="以 MCP 服务器方式运行（stdio），给 Claude Code、Codex 用")
+    sub.add_parser("nekotoba-mcp", help="本机桥接：以 stdio MCP 方式把请求转给 nekotoba 服务（令牌从钥匙串取）")
     return p
 
 
@@ -423,10 +424,16 @@ def cmd_send(args, cfg: C.Config) -> int:
     return 1 if bad else 0
 
 
+def cmd_nekotoba_mcp(args, cfg: C.Config) -> int:
+    from . import nekotoba_bridge
+
+    return nekotoba_bridge.main()
+
+
 COMMANDS = {
     "scan": cmd_scan, "status": cmd_status, "archive": cmd_archive, "pull": cmd_pull, "import": cmd_import,
     "fetch": cmd_fetch, "search": cmd_search, "content": cmd_content, "storage": cmd_storage, "session": cmd_session,
-    "mcp": cmd_mcp, "send": cmd_send,
+    "mcp": cmd_mcp, "send": cmd_send, "nekotoba-mcp": cmd_nekotoba_mcp,
 }
 
 
