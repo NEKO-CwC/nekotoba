@@ -84,17 +84,22 @@ def transcribe(wav: np.ndarray, context: str, log=print) -> tuple[list[dict], li
         dtype=torch.bfloat16,
         device_map="cuda:0",
         attn_implementation="sdpa",
-        max_inference_batch_size=1,
+        max_inference_batch_size=S.ASR_BATCH,
         max_new_tokens=768,
     )
+    m.processor.tokenizer.padding_side = "left"  # 几块一起生成时短的那块要在左边补齐
     st["asr_load_s"] = round(time.time() - t0, 1)
+    st["asr_batch"] = S.ASR_BATCH
     t0 = time.time()
     chunks = []
-    for k, (w, off) in enumerate(parts):
-        r = m.transcribe(audio=(w, SR), language="Chinese", context=context)[0]
-        chunks.append(dict(index=k, start=round(off, 3), end=round(off + len(w) / SR, 3), text=r.text))
-        if k % 10 == 0:
-            log(f"写字 {k + 1}/{len(parts)}")
+    B = max(1, S.ASR_BATCH)
+    for i in range(0, len(parts), B):
+        group = parts[i : i + B]
+        rs = m.transcribe(audio=[(w, SR) for w, _ in group], language=["Chinese"] * len(group), context=[context] * len(group))
+        for k, ((w, off), r) in enumerate(zip(group, rs), start=i):
+            chunks.append(dict(index=k, start=round(off, 3), end=round(off + len(w) / SR, 3), text=r.text))
+        if (i // B) % max(1, 10 // B) == 0:
+            log(f"写字 {min(i + B, len(parts))}/{len(parts)}")
     st["asr_s"] = round(time.time() - t0, 1)
     st["asr_peak_mb"] = round(torch.cuda.max_memory_reserved() / 2**20)
     del m

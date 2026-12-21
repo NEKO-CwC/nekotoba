@@ -1,8 +1,13 @@
-"""唯一碰显卡的线程：从队列里一条一条取，写字 → 对时间 → 声纹 → 分人 → 存本地 → 写 WebDAV。"""
+"""两个线程。显卡线程：从队列里一条一条取，写字 → 对时间 → 声纹 → 分人 → 存本地。
+WebDAV 线程：显卡线程转完一条就交过来，这边写原始录音和文字稿。
+
+写 WebDAV 不放在显卡线程里：一条 20 到 36 分钟的录音要写三四分钟，放在一起时显卡这段时间一直空着，
+实测占了整批用时的三分之一。"""
 
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import time
 import traceback
@@ -12,6 +17,7 @@ from . import models as M
 from . import store
 
 STATE = {"gpu": None, "gpu_error": None, "current": None}
+_DAV_Q: queue.Queue[str] = queue.Queue()
 
 
 def run_one(job: dict) -> None:
@@ -53,19 +59,27 @@ def run_one(job: dict) -> None:
         stats=st,
     )
     p = store.save_result(jid, result)
-    store.update(jid, result=str(p))
-    store.update(jid, status="done", finished=store.now(), progress=f"完成，用时 {st['total_s']:.0f} 秒")
-    log_dav = push_dav(store.get_job(jid), result)
-    if log_dav:
-        store.update(jid, progress=f"完成，用时 {st['total_s']:.0f} 秒；{log_dav}")
+    meta = dict(job["meta"])
+    meta["dav_pending"] = store.now()  # 写完才去掉；服务中途停了，重启后照这个补写
+    store.update(
+        jid,
+        result=str(p),
+        status="done",
+        finished=store.now(),
+        progress=f"完成，用时 {st['total_s']:.0f} 秒；等着写 WebDAV",
+        meta=json.dumps(meta, ensure_ascii=False),
+    )
+    _DAV_Q.put(jid)
 
 
 def push_dav(job: dict, result: dict | None = None) -> str:
     """原始录音和文字稿写进 WebDAV。失败不算任务失败：字已经转好了，记下来，空闲时再试。"""
     d = store.dav()
-    if d is None:
-        return ""
     meta = dict(job["meta"])
+    if d is None:
+        if meta.pop("dav_pending", None):
+            store.update(job["id"], meta=json.dumps(meta, ensure_ascii=False))
+        return ""
     try:
         result = result or store.load_result(job)
         meta["dav_raw"] = store.push_raw(d, job["name"], job["audio"])
@@ -74,7 +88,8 @@ def push_dav(job: dict, result: dict | None = None) -> str:
         note = "已写进 WebDAV"
     except Exception as e:
         meta["dav_error"] = f"{store.now()} {str(e)[:300]}"
-        note = "WebDAV 没写成，空闲时会自动重试"
+        note = "WebDAV 没写成，过一会儿自动重试"
+    meta.pop("dav_pending", None)
     store.update(job["id"], meta=json.dumps(meta, ensure_ascii=False))
     return note
 
@@ -85,7 +100,7 @@ def retry_dav() -> None:
             store.update(j["id"], status="done", error=None)  # 旧版本把写 WebDAV 失败算成了任务失败；字其实转好了
             j = store.get_job(j["id"])
             j["meta"]["dav_error"] = "旧版本记成失败"
-        if j["status"] == "done" and j["meta"].get("dav_error"):
+        if j["status"] == "done" and (j["meta"].get("dav_error") or j["meta"].get("dav_pending")):
             note = push_dav(j)
             store.update(j["id"], progress=f"完成；{note}")
 
@@ -97,16 +112,9 @@ def loop() -> None:
         STATE["gpu_error"] = str(e)
         return  # 卡不对就不干活；/health 会报出来
     store.requeue_running()
-    last_retry = 0.0
     while True:
         job = store.claim_next()
         if not job:
-            if time.time() - last_retry > 300:  # 空闲时每 5 分钟补写一次没写进 WebDAV 的
-                last_retry = time.time()
-                try:
-                    retry_dav()
-                except Exception:
-                    pass
             time.sleep(2)
             continue
         STATE["current"] = job["id"]
@@ -118,7 +126,33 @@ def loop() -> None:
             STATE["current"] = None
 
 
+def dav_loop() -> None:
+    """一条一条写 WebDAV。队列空了 30 秒、离上次补写过了 5 分钟，就补写一次以前没写成的和上次停在半路的。"""
+    last_retry = 0.0
+    while True:
+        try:
+            jid = _DAV_Q.get(timeout=30)
+        except queue.Empty:
+            if time.time() - last_retry > 300:
+                last_retry = time.time()
+                try:
+                    retry_dav()
+                except Exception:
+                    pass
+            continue
+        job = store.get_job(jid)
+        if not job:
+            continue
+        try:
+            note = push_dav(job)
+        except Exception as e:  # push_dav 自己兜住了 WebDAV 的错；这里只防线程整个死掉
+            note = f"WebDAV 线程出错：{str(e)[:120]}"
+        if note:
+            store.update(jid, progress=f"{(job['progress'] or '完成').split('；')[0]}；{note}")
+
+
 def start() -> threading.Thread:
+    threading.Thread(target=dav_loop, name="nekotoba-dav", daemon=True).start()
     t = threading.Thread(target=loop, name="nekotoba-worker", daemon=True)
     t.start()
     return t
