@@ -1,11 +1,15 @@
 """两个线程。显卡线程：从队列里一条一条取，写字 → 对时间 → 声纹 → 分人 → 存本地。
 WebDAV 线程：显卡线程转完一条就交过来，这边写原始录音和文字稿。
 
-写 WebDAV 不放在显卡线程里：一条 20 到 36 分钟的录音要写三四分钟，放在一起时显卡这段时间一直空着，
-实测占了整批用时的三分之一。"""
+写 WebDAV 不放在显卡线程里：网络一慢，显卡就跟着空等。2026-12-22 以前容器只能走 IPv4 中转（每秒几十 KB），
+6 条共 97 分钟的录音要写 824 秒，30 分钟以上的写不完就断。
+
+WebDAV 线程先写新转完的；没有新的，才补写以前没写成的，一次一条，补完回头看有没有新的。
+没写成的那条按自己的等待时间再试（30 分钟起，每次翻倍，最多 4 小时），写不进去的不会一遍遍挡在新的前面。"""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import queue
 import threading
@@ -18,6 +22,9 @@ from . import store
 
 STATE = {"gpu": None, "gpu_error": None, "current": None}
 _DAV_Q: queue.Queue[str] = queue.Queue()
+RETRY_FIRST = 30 * 60  # 没写成的，至少隔 30 分钟再试
+RETRY_MAX = 4 * 3600  # 之后每次翻倍，最多隔 4 小时
+IDLE_WAIT = 30  # 没有新的时，隔多久看一次有没有该补写的
 
 
 def run_one(job: dict) -> None:
@@ -72,8 +79,17 @@ def run_one(job: dict) -> None:
     _DAV_Q.put(jid)
 
 
+def _backoff(tries: int) -> int:
+    return min(RETRY_FIRST * 2 ** (tries - 1), RETRY_MAX)
+
+
+def _short(msg: str, n: int = 300) -> str:
+    """错误太长时留头和尾：requests 的报错，原因（Caused by …）在最后。"""
+    return msg if len(msg) <= n else f"{msg[:100]} … {msg[-(n - 100):]}"
+
+
 def push_dav(job: dict, result: dict | None = None) -> str:
-    """原始录音和文字稿写进 WebDAV。失败不算任务失败：字已经转好了，记下来，空闲时再试。"""
+    """原始录音和文字稿写进 WebDAV。失败不算任务失败：字已经转好了，记下来，等一阵再试。"""
     d = store.dav()
     meta = dict(job["meta"])
     if d is None:
@@ -84,25 +100,76 @@ def push_dav(job: dict, result: dict | None = None) -> str:
         result = result or store.load_result(job)
         meta["dav_raw"] = store.push_raw(d, job["name"], job["audio"])
         meta["dav_transcript"] = store.push_transcript(d, job["name"], result)
-        meta.pop("dav_error", None)
+        for k in ("dav_error", "dav_tries", "dav_retry_at"):
+            meta.pop(k, None)
         note = "已写进 WebDAV"
     except Exception as e:
-        meta["dav_error"] = f"{store.now()} {str(e)[:300]}"
-        note = "WebDAV 没写成，过一会儿自动重试"
+        tries = int(meta.get("dav_tries") or 0) + 1
+        at = dt.datetime.fromisoformat(store.now()) + dt.timedelta(seconds=_backoff(tries))
+        meta.update(dav_error=f"{store.now()} {_short(str(e))}", dav_tries=tries,
+                    dav_retry_at=at.isoformat(timespec="seconds"))
+        note = f"WebDAV 没写成（第 {tries} 次），{at:%H:%M} 再试"
     meta.pop("dav_pending", None)
     store.update(job["id"], meta=json.dumps(meta, ensure_ascii=False))
     return note
 
 
-def retry_dav() -> None:
+def _unwritten(meta: dict) -> bool:
+    return bool(meta.get("dav_pending") or meta.get("dav_error"))
+
+
+def _due(meta: dict, now: dt.datetime) -> bool:
+    if meta.get("dav_pending"):
+        return True  # 服务半路停了、没来得及写的：不是失败，马上补
+    if not meta.get("dav_error"):
+        return False
+    try:
+        return dt.datetime.fromisoformat(meta["dav_retry_at"]) <= now
+    except (KeyError, TypeError, ValueError):
+        return True  # 旧版本记下的失败没有等待时间：补一次，失败了再按次数等
+
+
+def adopt_old_failures() -> None:
+    """旧版本把写 WebDAV 失败算成了任务失败；字其实转好了，改回完成，记成没写成，交给补写。"""
     for j in store.list_jobs(100000):
-        if j["status"] == "failed" and store.load_result(j) and "WebDAV" in (j["error"] or ""):
-            store.update(j["id"], status="done", error=None)  # 旧版本把写 WebDAV 失败算成了任务失败；字其实转好了
-            j = store.get_job(j["id"])
-            j["meta"]["dav_error"] = "旧版本记成失败"
-        if j["status"] == "done" and (j["meta"].get("dav_error") or j["meta"].get("dav_pending")):
-            note = push_dav(j)
-            store.update(j["id"], progress=f"完成；{note}")
+        if j["status"] == "failed" and "WebDAV" in (j["error"] or "") and store.load_result(j):
+            meta = dict(j["meta"], dav_error="旧版本记成失败")
+            store.update(j["id"], status="done", error=None, meta=json.dumps(meta, ensure_ascii=False))
+
+
+def next_retry() -> dict | None:
+    """该补写的一条：服务半路停了没写的先补，其次是没写成、等待时间已到的；同一类里先转完的先补。"""
+    now = dt.datetime.now(dt.timezone.utc)
+    due = [j for j in store.list_jobs(100000) if j["status"] == "done" and _due(j["meta"], now)]
+    due.sort(key=lambda j: (not j["meta"].get("dav_pending"), j["finished"] or ""))
+    return due[0] if due else None
+
+
+def _queued(jid: str) -> dict | None:
+    job = store.get_job(jid)
+    return job if job and _unwritten(job["meta"]) else None  # 补写时已经顺手写了的，跳过
+
+
+def next_dav_job(wait: float = IDLE_WAIT) -> dict | None:
+    """新转完的先写；没有新的，补一条；也没有该补的，等新的最多 wait 秒。"""
+    try:
+        return _queued(_DAV_Q.get_nowait())
+    except queue.Empty:
+        pass
+    job = next_retry()
+    if job:
+        return job
+    try:
+        return _queued(_DAV_Q.get(timeout=wait))
+    except queue.Empty:
+        return None
+
+
+def write_dav(job: dict) -> str:
+    note = push_dav(job)
+    if note:
+        store.update(job["id"], progress=f"{(job['progress'] or '完成').split('；')[0]}；{note}")
+    return note
 
 
 def loop() -> None:
@@ -127,28 +194,24 @@ def loop() -> None:
 
 
 def dav_loop() -> None:
-    """一条一条写 WebDAV。队列空了 30 秒、离上次补写过了 5 分钟，就补写一次以前没写成的和上次停在半路的。"""
-    last_retry = 0.0
+    """一条一条写 WebDAV，挑哪条见 next_dav_job。"""
+    try:
+        adopt_old_failures()
+    except Exception:
+        pass
     while True:
+        job = None
         try:
-            jid = _DAV_Q.get(timeout=30)
-        except queue.Empty:
-            if time.time() - last_retry > 300:
-                last_retry = time.time()
+            job = next_dav_job()
+            if job:
+                write_dav(job)
+        except Exception as e:  # push_dav 自己兜住了 WebDAV 的错；这里只防线程整个死掉，和同一条出错时空转
+            if job:
                 try:
-                    retry_dav()
+                    store.update(job["id"], progress=f"完成；WebDAV 线程出错：{str(e)[:120]}")
                 except Exception:
                     pass
-            continue
-        job = store.get_job(jid)
-        if not job:
-            continue
-        try:
-            note = push_dav(job)
-        except Exception as e:  # push_dav 自己兜住了 WebDAV 的错；这里只防线程整个死掉
-            note = f"WebDAV 线程出错：{str(e)[:120]}"
-        if note:
-            store.update(jid, progress=f"{(job['progress'] or '完成').split('；')[0]}；{note}")
+            time.sleep(IDLE_WAIT)
 
 
 def start() -> threading.Thread:

@@ -50,7 +50,7 @@ Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）    
 - **WSL 里 CUDA 报的"空闲"不是上限。** 它报的是 Windows 给每个进程的预算（6 GB 的卡约 5 GB），不扣别的进程用掉的。2026-12-22 在 A2000 上实测：报到 0 以后还能满速（约 240 GB/s）多用约 0.5 GB，物理显存（约 5.87 GB）满了才掉到 6 GB/s。驱动改成 MCDM 也一样，所以留在 WDDM。
 - **写字一次送两块**（`NEKOTOBA_ASR_BATCH`，默认 2）。一次一块时，每写一个字都要从 CPU 发几百个小任务，一个核跑满、显卡只用三成；两块快 1.6 倍，四块超显存。
 - **写字模型和对时间模型放不进同一块 6 GB**，分两趟装载：先写完整条的字，卸下，再对时间。
-- **一次一个模型。** 显卡线程串行跑；写 WebDAV 在另一个线程，不挡下一条（一条 20 到 36 分钟的录音要写三四分钟）。
+- **一次一个模型。** 显卡线程串行跑；写 WebDAV 在另一个线程，不挡下一条。那个线程先写新转完的；没写成的隔 30 分钟再试，之后每次翻倍、最多隔 4 小时，一次补一条，补完回头先看有没有新的。
 - 启动时断言"只看得到一张卡、名字里有 `NEKOTOBA_GPU_MATCH`"，不对就不干活，`/health` 会报出来。
 
 ## 存在哪里
@@ -137,6 +137,7 @@ docker compose logs -f
 
 - WebDAV 密码不要手写进 `.env`：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\set-secret.ps1 NEKOTOBA_DAV_PASSWORD`，提示输入、不显示，写完用这个账户连一次 WebDAV。从 Mac 经 SSH 运行要加 `ssh -t`。
 - **Docker Desktop 本身的启动、重启、停止只能在 Windows 桌面上做**，不要经 SSH 运行 `docker desktop start/restart` 或直接启动它的 exe：那样它会跑在 SSH 的后台会话里，取不到 Windows 凭据，后台服务崩掉，弹一个谁也看不见的报错框（选项之一是"恢复出厂设置"，会清掉镜像和模型卷）。2026-12-21 踩过。
+- 容器要有 IPv6 才走得了直连（见[网络](#网络)）：`compose.yaml` 给默认网络开了 `enable_ipv6`，出去由 Docker Desktop 经宿主机转发，宿主机要有 IPv6。改了网络设置要先 `scripts\dc.ps1 down` 再 `up -d`，网络才会重建；数据卷不受影响。
 - 从 Mac 经 SSH 操作 compose，用 `scripts\dc.ps1` 代替 `docker compose`（参数一样，如 `scripts\dc.ps1 up -d`）。直接用 `docker compose` 会报 "A specified logon session does not exist"：docker 会去 Windows 凭据管理器取登录信息，SSH 会话里取不到。
 
 ## 开发
@@ -255,7 +256,11 @@ voicememo archive --file ~/Downloads/屏幕录像.mp4 --title 周会 --time '202
 
 ### 网络
 
-WebDAV 服务器可能同时有 IPv6（直连）和 IPv4（经中转）两个地址。其中一条坏了时 TCP 照样能连上、TLS 握手却会失败，所以连不上时会依次改走 IPv6、IPv4，并把能用的那条记在 `~/.voicememo/net.json`，一天之内先走它。
+WebDAV 服务器有 IPv6（直连）和 IPv4（经中转，握手要 0.7 秒，直连 0.15 秒）两个地址。先走 IPv6，不通再走 IPv4；退到 IPv4 时记在 `~/.voicememo/net.json`，一小时之内先走它。
+
+- 不交给系统挑，因为中转那条上传极慢：2026-12-22 在 Windows 显卡机上实测，IPv6 传 37 MB 用 4.4 秒，IPv4 每秒只有 51 到 65 KB，几十 MB 的录音写不完就断。系统又常常先挑 IPv4（容器里的 IPv6 是内网地址，按默认规则排在 IPv4 后面）。
+- 只记一小时：在中转上多待一天，大文件就一天写不进去。
+- 一条坏了时 TCP 照样能连上、TLS 握手却会失败（2026-12-01 实测），requests 不会因此换地址，所以由这里换。
 
 ### 本机文件
 
