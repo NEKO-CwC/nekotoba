@@ -1,0 +1,270 @@
+# nekotoba
+
+一台 Windows 显卡机器上常驻的本地转写服务：录音在本地转成带说话人的文字稿，跨录音认出同一个人，维护一张越用越准的词表；原始录音、文字稿、词表、人表都存进你自己的 WebDAV。agent（Claude Code、Codex）从任何一台机器经 MCP 读写。录音不出家门。
+
+同一个仓库里还有 Mac 上的 [voicememo 客户端](#voicememo-客户端mac)：找语音备忘录里的录音、送去转写、把结果整理进 WebDAV 的 `content/`。
+
+## 它做什么
+
+| | 做什么 | 用什么 |
+|---|---|---|
+| 写字 | 录音 → 文字，30 秒一块 | Qwen3-ASR-1.7B（bf16） |
+| 对时间 | 每个词在录音里的起止时间 | Qwen3-ForcedAligner-0.6B |
+| 分人 | 按声纹把字分给说话人，参数锁死 | CAM++ + ERes2NetV2 两个声纹模型合用 |
+| 认人 | 每条录音每个人一个平均声纹，跨录音相似度 ≥ 0.76 的归成同一个人，名字由人来填 | 同上的声纹 + 人表 |
+| 词表 | 人名、单位名、产品名、圈内叫法，转写时作为 context 喂给 Qwen | WebDAV 里的 `glossary.yaml`，agent 改 |
+
+和通义听悟对比的实验（六条多人现场录音，约 231 分钟）：两家写得不一样的地方盲评本地 46 处对、听悟 20 处对；听悟把一句话劈给两个人的 84 处，本地接回 74 处；两小时的录音约 25 分钟跑完。不到一秒的插话（"对对对"）拆不出来，会并给前后的人——这是已知的、接受的毛病。
+
+## 整体
+
+```
+Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）              WebDAV
+ voicememo ──── 上传录音 ────▶  nekotoba 容器（一个端口）                     voicememo/
+                                 HTTP：上传、任务、结果                         raw/          原始录音，只增不改
+                                 MCP：给 agent                                  transcripts/  本地文字稿（含声纹）
+                                 worker：唯一碰显卡的线程，一次一条 ──写──▶      glossary.yaml 词表
+ agent（任何机器）◀──── MCP ────┘ 只看得到指定的那张卡                          people/people.yaml 人表
+```
+
+- 一个容器。worker 是里面唯一碰显卡的线程，任务排在 SQLite 里一条一条跑，同一时间只装一个大模型。
+- 语音备忘录只在 Mac 上，所以 Mac 上的 voicememo 负责把录音送过来；别的事都在服务里。
+- WebDAV 是唯一的真相；容器的数据卷里只有任务记录、待处理音频和结果缓存，丢了能重建。
+
+## 技术栈
+
+| 层 | 选的 | 为什么 |
+|---|---|---|
+| 宿主 | Windows 11，Docker Desktop（WSL2 后端） | 显卡在这台机器上 |
+| 显卡 | 只用一张卡（按 UUID 指定，例：RTX A2000 6 GB） | 另一张卡留给别的用途 |
+| 镜像 | `python:3.12-slim` + torch 2.8（cu128）+ ffmpeg | Linux 里不用再打 Windows 上那些补丁 |
+| 模型 | Qwen3-ASR-1.7B、Qwen3-ForcedAligner-0.6B、CAM++、ERes2NetV2 | 实验选定；不装慢三倍、会切句的 MOSS，也不装字粗的 FunASR |
+| 服务 | MCP 官方 Python SDK 的 streamable HTTP，HTTP 接口挂在同一个应用上 | 一个端口，HTTP 给客户端，MCP 给 agent |
+| 任务 | SQLite 队列，一个 worker 线程 | 只有一张卡、一次一个模型，用不上 Redis/Celery |
+| 存储 | WebDAV；模型从宿主机目录只读挂进来 | 模型几 GB，不进镜像 |
+| 访问 | 除 `/health` 外都要 Bearer 令牌；只在内网 / Tailscale 里用 | 不开公网 |
+
+## 显卡和显存
+
+- **超了显存不报错。** Windows 驱动在显存不够时会悄悄借内存，慢五十倍左右。WSL2 里的 CUDA 走的是同一个驱动，所以容器里在代码里设上限（`NEKOTOBA_VRAM_CAP_MB`，默认 4950），按实测空闲显存定。
+- **写字模型和对时间模型放不进同一块 6 GB**，分两趟装载：先写完整条的字，卸下，再对时间。
+- **一次一个模型。** worker 串行跑。
+- 启动时断言"只看得到一张卡、名字里有 `NEKOTOBA_GPU_MATCH`"，不对就不干活，`/health` 会报出来。
+
+## 存在哪里
+
+WebDAV 的 `voicememo/` 下（和 voicememo 客户端共用，原有的 `raw/`、`content/` 不动）：
+
+```
+voicememo/
+  raw/2026/12/2026-12-21_1433_标题_0b9f3c2a.m4a          原始录音，只增不改
+  raw/2026/11/2026-11-30_2318_标题_0b9f3c2a.docx         听悟时期的原文，照旧可读
+  transcripts/2026/12/2026-12-21_1433_标题_0b9f3c2a.json  本地文字稿：逐词时间、说话人、各人的平均声纹、模型和词表版本
+  glossary.yaml                                         词表
+  people/people.yaml                                    人表：名字、出现在哪些录音的哪个说话人号
+```
+
+- 原始录音留着，是为了词表变好之后能重转旧录音。重转会覆盖 `transcripts/` 里的同名文件；文件里写明用的是哪版词表。
+- 文件名规则和 voicememo 一样：北京时间、末尾 8 位是录音 ID 的前 8 位。
+
+## 词表
+
+`glossary.yaml` 一行一个词，可带说明：
+
+```yaml
+- term: OpenList
+- term: Qwen3-ASR
+- term: 示例科技
+  note: 一家合作公司
+```
+
+- agent 整理笔记时发现文字稿写错的专有名词，用 MCP 的 `glossary` 加进来；之后可以用 `retranscribe` 挑录音重转。
+- 每条文字稿记下词表的版本（哈希），方便对比加词前后。
+
+## 认人
+
+- 每条录音转完，每个说话超过 8 秒的人有一个平均声纹，存在文字稿的 JSON 里。
+- 跨录音相似度 ≥ 0.76、又不在同一条录音里的，归成同一个人（`P1`、`P2`…）。
+- 人表里的名字只由人来填（MCP 的 `people`，action=name）；没填名字的人在文字稿里显示成 `P3（未命名）`。
+- 话少的人（几句插话）声纹不够，不参与认人。
+
+## 接口
+
+HTTP（除 `/health` 外都要 `Authorization: Bearer <令牌>`）：
+
+```
+GET  /health                     显卡、队列、WebDAV
+POST /recordings                 multipart：file，可选 name / title / recorded_at / source_id / force=1
+GET  /jobs                       最近的任务
+GET  /jobs/{id}                  一个任务（id 也可以是录音名）
+GET  /jobs/{id}/transcript       文字稿 JSON
+```
+
+```bash
+curl -H "Authorization: Bearer $NEKOTOBA_TOKEN" -F file=@会议.m4a -F title=周会 \
+     -F recorded_at=2026-12-21T14:33:00+08:00 http://<服务地址>:8765/recordings
+```
+
+MCP（`http://<服务地址>:8765/mcp`，streamable HTTP，同样带令牌）：`status`、`transcripts`、`fetch`、`search`、`glossary`、`retranscribe`、`people`。
+
+## 部署
+
+Windows 上：
+
+1. 装好 Docker Desktop（WSL2 后端），**在桌面上打开它**（从 SSH 远程启动会落在后台会话里，断开就退出）。设置里打开开机启动，服务才能常驻。
+2. 确认容器里看得到要用的那张卡：
+
+```powershell
+nvidia-smi --query-gpu=index,name,uuid --format=csv
+docker run --rm --gpus "device=<那张卡的 UUID>" nvidia/cuda:12.8.1-base-ubuntu24.04 nvidia-smi -L
+```
+
+3. 把四个模型放进一个目录（`MODELS_DIR`），结构见 `.env.example`。
+4. 起服务：
+
+```bash
+cp .env.example .env              # 填 GPU_UUID、MODELS_DIR、NEKOTOBA_TOKEN、WebDAV
+docker compose up -d --build      # restart: unless-stopped
+docker compose logs -f
+```
+
+镜像构建时要能连上 PyPI（默认用阿里云镜像，`--build-arg PIP_INDEX_URL=…` 可改）、download.pytorch.org 和 GitHub；运行时只连 WebDAV。
+
+## 开发
+
+```bash
+uv run --python 3.12 --with pytest --with pyyaml --with numpy --with scipy --with scikit-learn pytest -q
+```
+
+## 还没做的
+
+- 跟会：会议中按块送音频、增量出字，块之间的说话人号用声纹接上。
+- Mac 上新录音自动送：现在用 voicememo 或上面的 curl 手动送。
+- 视频的截图：听悟会按画面变化截图，本地这套没有。
+
+---
+
+## voicememo 客户端（Mac）
+
+把 Mac 上“语音备忘录”的录音交给通义听悟转写，转写完立刻取回原文 docx，存进你自己的 WebDAV；再由 agent 按需要整理进 `content/`。
+
+它只做确定性的事：找录音、上传、等转写、取回原文、核对、记录、按段读回来、找词、读写 content。理解和整理（摘要、专题、备份）由 agent 按 [skill/SKILL.md](skill/SKILL.md) 来做。
+
+### 存在哪里
+
+WebDAV（OpenList 的 `dav` 账户）下的 `voicememo/`：
+
+```
+voicememo/
+  raw/2026/11/2026-11-30_2318_标题_0b9f3c2a.docx          听悟导出的原文，只增不改
+  raw/2026/12/2026-12-09_1433_标题_a9c07413.docx          视频任务的原文，听悟截的图嵌在里面
+  raw/2026/12/2026-12-09_1433_标题_a9c07413.frames.json   视频任务的画面清单：每张图的时间和听悟的摘要
+  content/                                               自由整理，怎么组织写在 content/README.md 里
+```
+
+- 文件名里的时间按**北京时间**（可以改）。不用设备时区，也不用语音备忘录文件名里的时间：设备时区不一定是你当时所在地；文件名的年份按周计，年底几天会写成下一年。
+- 文件名末尾 8 位是录音 ID 的前 8 位。靠它认出“这条已经进过 raw”，本机记录丢了也不会重复上传。
+- 听悟里的任务名和文件名一样，方便对照。不是 voicememo 传的任务（比如在听悟网页上手动传的）用 `import` 取回：时间取听悟收到它的时间，标题取任务名，末尾 8 位取任务 ID（transId）的 sha256 前 8 位，同一个任务永远得到同一个名字。
+
+### 安装
+
+```bash
+scripts/magpie-install.sh
+```
+
+它把命令装到 `~/.local/bin/voicememo`，把 skill 和 MCP 服务交给 Magpie，Claude Code 和 Codex 都能用（MCP 只留在这台 Mac）。重复运行就是更新。已经开着的 agent 会话要重开才能用上新的工具。
+
+第一次用：
+
+1. 给运行它的终端（和 agent）开“完全磁盘访问权限”（系统设置 → 隐私与安全性），否则读不到语音备忘录。
+2. `voicememo storage login`：输入 WebDAV 密码（不显示），存进钥匙串（服务名 `voicememo-dav`）。也可以加 `--from-magpie`，从 Magpie 的同步配置导入（地址和账户要一致才会导入）。
+3. `voicememo storage init`：建好 `raw/` 和 `content/`。
+4. 听悟要在 browser-sessions 里保持登录。`voicememo status` 能看到；登录失效了运行 `voicememo session open`，在打开的页面里重新登录。
+
+### 用法
+
+```bash
+voicememo scan                                   # 最近 7 天的录音和状态
+voicememo scan --since 2026-11-01 --until 2026-12-01
+voicememo status                                 # 听悟登录、剩余时长、WebDAV、没做完的录音、后台任务
+voicememo archive --last 2d                      # 只列计划，不上传
+voicememo archive --last 2d --yes                # 上传、等转写、取回原文存进 raw
+voicememo archive --id 0b9f3c2a --yes --no-wait  # 只上传，之后用 pull 取回
+voicememo pull                                   # 取回转写中的录音
+voicememo import                                 # 听悟默认文件夹里还没进 raw 的任务（比如网页上手动传的）
+voicememo import --name meeting_01               # 取回一个：只列计划
+voicememo import --name meeting_01 --yes         # 存进 raw；视频的话连画面清单一起存
+voicememo fetch 0b9f3c2a                         # 按段读原文
+voicememo fetch 0b9f3c2a --segments 3-5 --json
+voicememo search 预算 审批 --since 2026-11-01     # 一段话里同时有“预算”和“审批”
+voicememo content ls                             # content 里的文件和 version
+voicememo content read notes/2026/11/x.md
+voicememo content write notes/2026/11/x.md --file x.md --expect <version>
+voicememo content pull                           # 整份拉到 ~/.voicememo/content，大改时用
+voicememo content push --dry-run                 # 看要推什么；去掉 --dry-run 才推
+voicememo session open                           # 听悟登录失效时，在浏览器里重新登录
+voicememo archive --file ~/Downloads/会议.m4a --title 周会 --time '2026-11-29 14:00' --yes
+voicememo archive --file ~/Downloads/屏幕录像.mp4 --title 周会 --time '2026-12-09 14:20' --yes   # 视频也行
+```
+
+- 时间范围：`--since`（含）和 `--until`（不含）按北京时间理解；也可以用 `--last 6h`、`--last 2d`，或者 `--id`（可写多次）。
+- “最近删除”里的录音默认不算，要算就加 `--include-deleted`。短于 3 秒的录音跳过。
+- `scan` 里的状态：未转写、上传中断、转写中、已进 raw、失败、太短、最近删除。
+- `archive` 不加 `--yes` 只列计划。上传前会检查听悟是否登录、剩余时长够不够。
+- content 里改、删已有的文件要带上读到的 version（`--expect`），对不上就不动，不会覆盖别人的改动。`push` 前会核对远端在 `pull` 之后有没有被改过；本地删掉的文件只有加 `--delete` 才会在远端删掉。
+
+### 视频和画面
+
+`archive --file` 收音频，也收视频（mp4、mov、m4v、mkv、avi、wmv、flv、webm）。视频上传时标成视频，听悟会按画面变化自动截整屏图（它叫“PPT 提取”），并且：
+
+- **图**嵌在导出的 docx 里，随 raw 原样保存，不重复存。读的时候从 docx 里抽出来放进本机缓存 `~/.voicememo/cache/frames/<短ID>/f01.png …`，格式按内容判断（docx 里叫 .jpeg 的图其实是 PNG）。
+- **画面清单**（每张图的序号、在视频里的时间、听悟写的摘要）存在 raw 里和 docx 同名的 `.frames.json`，取回时存一次，只增不改。听悟的任务被删了它也还在。
+- `fetch` 把图挂在它前面最近一段发言之后：每张给序号、时间、摘要和本机 PNG 的路径；只抽这次读到的段落里的图。`search` 也会找图的摘要，命中写成“画面 4 · 03:25（#3 附近）”。
+- 听悟的“摘要”是那段时间里**说了什么**的摘要，不是对画面内容的描述；图里有什么（页面、文字、屏幕上的时钟）要自己看图。
+- 画面比转写晚做完时，`archive` 和 `import` 会等画面做完再取回：现在导出的 docx 里会缺图，而 raw 只增不改，补不回来。
+- 听悟不一定出图：音频没有；视频要看内容。2026-12-09 实测，一个真的屏幕录像（10 分钟）出了 11 张；用同样的截图合成的静态幻灯片视频（27 秒、110 秒）听悟都说“没找到 PPT”。没有图就不写画面清单。
+- 手动传到听悟网页上的任务，用 `import` 取回；取回时图和画面清单一起存。已经在 raw 里的 docx 不动，只补缺的画面清单。
+- 整理成笔记时，agent 在笔记里多写一节“画面”：只写图比文字稿多出来的东西（“这里”指屏幕上的哪一块、屏幕上的字和规则、前后画面的变化），每条带 `[F3 03:12]` 这样的引用（第 3 张图、视频里的 3 分 12 秒）；值得留的三五张图放进 `content/assets/<短ID>/`，其余的在 raw 的 docx 里。整屏里有别人的聊天、系统通知或成片的姓名名单的图不放进去，只写文字。细则在 [skill/SKILL.md](skill/SKILL.md) 的“整理有画面的录音”，第一份例子是 `content/notes/2026/12/2026-12-09_1433_meeting_01_a9c07413.md`。
+- 整屏截图会带上浏览器标签页、书签、任务栏……里面常有私人内容：只放你自己的 WebDAV，别发到别处。
+
+### 给 agent 用（MCP）
+
+`voicememo mcp` 以 stdio 方式提供 MCP 工具，名字和命令一样：`scan`、`status`、`archive`、`pull`、`import`、`fetch`、`search`、`content`。
+
+- `archive` 不带 `confirm` 只给计划；带 `confirm=true` 时检查登录和剩余时长，然后把上传、等转写、取回放到**后台进程**里做，马上返回（Codex 的工具调用默认 60 秒就超时）。后台进程跑的就是 `voicememo archive --id … --yes`，日志在 `~/.voicememo/logs/`，`status` 会带上最后几行。
+- `import` 不带名字列出还没进 raw 的听悟任务；带 `name` 或 `trans_id` 给计划；带 `confirm=true` 放到后台做（`voicememo import --yes --trans-id …`）。
+- 同一时间只跑一个 archive、pull 或 import，不管是终端里跑的还是后台的。
+- agent 怎么用这些工具、怎么整理 content，写在 [skill/SKILL.md](skill/SKILL.md)。
+
+### 怎么和听悟打交道
+
+- 听悟的请求都交给另一台机器（config.toml 里的 `sessions_host`）上的 browser-sessions，在已登录的浏览器里发出。本机不保存听悟的 cookie。
+- 每次运行自己开一条 SSH 隧道到 browser-sessions（随机端口，用完就关）。令牌从 k8s Secret 读进内存，不落盘；它只能调用 `tingwu/health`、`tingwu/api`、`common/fetch`。
+- 音频用听悟给的 STS 临时凭证从本机直传 OSS，不经过那台机器。
+- 原文 docx 下载到本机，再写进 WebDAV，写完核对大小。raw 里已经有同名文件就保留原文件。
+- 听悟转写的时间不稳定：几秒的录音一般十几秒，偶尔要七八分钟。
+
+### 网络
+
+WebDAV 服务器可能同时有 IPv6（直连）和 IPv4（经中转）两个地址。其中一条坏了时 TCP 照样能连上、TLS 握手却会失败，所以连不上时会依次改走 IPv6、IPv4，并把能用的那条记在 `~/.voicememo/net.json`，一天之内先走它。
+
+### 本机文件
+
+都在 `~/.voicememo/`（可以用环境变量 `VOICEMEMO_HOME` 改）：
+
+- `state.json`：每条录音做到了哪一步（uploading → transcribing → done，出错是 failed），以及听悟的原始状态码。中断后再运行会接着做。
+- `cache/`：读过的原文和画面清单（`cache/raw/…`），以及从视频的 docx 里抽出来的图（`cache/frames/<短ID>/`）。
+- `content/`：`content pull` 默认拉到这里。
+- `logs/`、`job.json`、`job.lock`：后台任务的日志、最近一个任务的结果、同一时间只跑一个任务用的锁。
+- `oss-checkpoints/`：大文件分片上传的断点。
+- `net.json`：WebDAV 能用的线路。
+- `config.toml`：WebDAV 地址和 browser-sessions 所在机器必须写在这里，其余是覆盖默认设置，例如
+
+```toml
+dav_url = "https://dav.example.com/dav/"   # 必填，没有默认值
+sessions_host = "100.x.y.z"               # 必填：跑 browser-sessions 的机器（SSH 用）
+timezone = "Asia/Shanghai"
+lang = "cn"        # cn 中文、en 英文、ja 日文、cant 粤语、cn_en 中英混合
+speakers = 0       # 区分说话人（听悟的取值）：-1 不区分、1 单人、2 两人、0 多人
+min_seconds = 3.0
+```

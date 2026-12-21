@@ -1,0 +1,36 @@
+[project]
+name = "voicememo"
+version = "0.2.0"
+description = "nekotoba：Windows 显卡上常驻的本地转写服务（Qwen3-ASR + 声纹分人 + 词表），加上 Mac 上把语音备忘录送进去、把结果整理进 WebDAV 的 voicememo 客户端。"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "mcp>=2.3,<3",
+  "oss2>=2.19",
+  "requests>=2.32",
+]
+
+[project.optional-dependencies]
+# 服务端（容器里用）。torch 和 qwen-asr 在 Dockerfile 里按 CUDA 版本单独装。
+server = [
+  "pyyaml",
+  "scipy",
+  "scikit-learn",
+  "soundfile",
+  "uvicorn",
+]
+
+[project.scripts]
+voicememo = "voicememo.cli:main"
+nekotoba = "nekotoba.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voicememo", "src/nekotoba"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

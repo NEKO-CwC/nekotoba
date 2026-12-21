@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+data/
+
+# 私人资料：实验报告、方案细节、会议文字稿、录音和声纹
+/docs/results/
+/docs/plan.md
+/2026-*.md
+*.wav
+*.m4a
+*.npz

@@ -1,0 +1,25 @@
+services:
+  nekotoba:
+    build: .
+    image: nekotoba:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      CUDA_VISIBLE_DEVICES: ${GPU_UUID}
+      NEKOTOBA_MODELS: /models
+      NEKOTOBA_DATA: /data
+    ports:
+      - "${NEKOTOBA_PORT:-8765}:8765"
+    volumes:
+      - ${MODELS_DIR}:/models:ro
+      - nekotoba-data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_UUID}"]
+              capabilities: [gpu]
+
+volumes:
+  nekotoba-data: {}

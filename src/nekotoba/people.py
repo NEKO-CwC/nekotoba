@@ -1,0 +1,168 @@
+"""跨录音认人。
+
+每条文字稿里存着每个说话人的平均声纹（两个模型拼起来的 384 维）。把所有录音里说够 8 秒的
+说话人放在一起：和某个人的平均声纹相似度 ≥ 0.76、且这个人在同一条录音里还没出现过，就算同一个人；
+否则另起一个人。实验里录音主人两两 0.79–0.90，不同人之间最高 0.73–0.74，门槛放在中间。
+
+人表存在 WebDAV 的 people/people.yaml（本地 /data/people.json 是缓存）：
+  - id: P3
+    name: 某某            # 只有用户亲口确认的才写；agent 不许猜
+    members: [{recording: <名字>, speaker: S2, seconds: 312.5, sim: 0.88}, ...]
+重建时按成员重合把旧的 id 和名字接过去，所以填过的名字不会丢。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+from . import store
+
+THRESHOLD = 0.76
+MIN_SECONDS = 8.0
+LOCAL = Path(store.DATA) / "people.json"
+
+
+def _l2(x):
+    return x / max(float(np.linalg.norm(x)), 1e-9)
+
+
+def cluster(entries: list[dict], threshold: float = THRESHOLD) -> list[dict]:
+    """entries: [{recording, speaker, seconds, vec}] → [{members:[...], centroid}]，按总时长从多到少。"""
+    people: list[dict] = []
+    for e in sorted(entries, key=lambda x: -x["seconds"]):
+        v = _l2(np.asarray(e["vec"], dtype=np.float32))
+        best, best_s = None, -1.0
+        for p in people:
+            if e["recording"] in p["recs"]:
+                continue  # 同一条录音里的两个号不会是同一个人
+            s = float(p["centroid"] @ v)
+            if s > best_s:
+                best, best_s = p, s
+        m = {k: e[k] for k in ("recording", "speaker", "seconds")}
+        if best is not None and best_s >= threshold:
+            m["sim"] = round(best_s, 3)
+            best["members"].append(m)
+            best["recs"].add(e["recording"])
+            best["sum"] += v * e["seconds"]
+            best["centroid"] = _l2(best["sum"])
+        else:
+            m["sim"] = 1.0
+            people.append(dict(members=[m], recs={e["recording"]}, sum=v * e["seconds"], centroid=v))
+    for p in people:
+        p.pop("recs")
+        p.pop("sum")
+        p["seconds"] = round(sum(m["seconds"] for m in p["members"]), 1)
+    people.sort(key=lambda p: (-len(p["members"]), -p["seconds"]))
+    return people
+
+
+def entries_from(results: list[dict]) -> list[dict]:
+    out = []
+    for r in results:
+        secs = {s["id"]: s["seconds"] for s in r.get("speakers", [])}
+        for spk, vec in (r.get("voiceprints") or {}).items():
+            if secs.get(spk, 0) >= MIN_SECONDS and np.linalg.norm(vec) > 0.5:
+                out.append(dict(recording=r["name"], speaker=spk, seconds=secs[spk], vec=vec))
+    return out
+
+
+def assign_ids(new: list[dict], old: list[dict]) -> list[dict]:
+    """按成员（录音, 号）重合把旧 id、名字接过来；其余的给新 id。"""
+    key = lambda m: (m["recording"], m["speaker"])  # noqa: E731
+    used, nxt = set(), 1 + max([int(p["id"][1:]) for p in old if p.get("id", "P0")[1:].isdigit()] + [0])
+    for p in new:
+        mine = {key(m) for m in p["members"]}
+        best, ov = None, 0
+        for o in old:
+            k = len(mine & {key(m) for m in o.get("members", [])})
+            if k > ov and o["id"] not in used:
+                best, ov = o, k
+        if best:
+            p["id"], p["name"] = best["id"], best.get("name")
+            used.add(best["id"])
+        else:
+            p["id"], p["name"] = f"P{nxt}", None
+            nxt += 1
+    return new
+
+
+def _load() -> list[dict]:
+    d = store.dav()
+    if d is not None:
+        try:
+            if d.stat("people/people.yaml") is not None:
+                return yaml.safe_load(d.get("people/people.yaml").decode()) or []
+        except Exception:
+            pass
+    return json.loads(LOCAL.read_text(encoding="utf-8")) if LOCAL.exists() else []
+
+
+def _save(people: list[dict]) -> str:
+    clean = [{k: p[k] for k in ("id", "name", "seconds", "members") if k in p} for p in people]
+    LOCAL.parent.mkdir(parents=True, exist_ok=True)
+    LOCAL.write_text(json.dumps(clean, ensure_ascii=False), encoding="utf-8")
+    d = store.dav()
+    if d is None:
+        return "只存在本地（没配 WebDAV）"
+    d.makedirs("people")
+    d.put("people/people.yaml", yaml.safe_dump(clean, allow_unicode=True, sort_keys=False).encode(), "application/yaml")
+    return "已写进 WebDAV"
+
+
+def _results() -> list[dict]:
+    out = []
+    for j in store.list_jobs(100000):
+        r = store.load_result(j) if j["status"] == "done" else None
+        if r and r["name"] not in {x["name"] for x in out}:
+            out.append(r)
+    return out
+
+
+def rebuild() -> dict:
+    people = assign_ids(cluster(entries_from(_results())), _load())
+    saved = _save(people)
+    return dict(saved=saved, people=len(people), recurring=sum(len(p["members"]) > 1 for p in people))
+
+
+def set_name(pid: str, name: str) -> dict:
+    people = _load()
+    for p in people:
+        if p["id"] == pid:
+            p["name"] = name
+            return dict(saved=_save(people), person=pid, name=name)
+    return dict(error=f"没有 {pid}")
+
+
+def labels_for(recording: str) -> dict[str, str]:
+    """某条录音里 S1、S2… 对应的人：有名字写名字，没名字写 P 号。"""
+    out = {}
+    for p in _load():
+        for m in p.get("members", []):
+            if m["recording"] == recording:
+                out[m["speaker"]] = p.get("name") or p["id"]
+    return out
+
+
+def samples(result: dict, speaker: str, n: int = 3, min_len: int = 12) -> list[str]:
+    """一个人在一条录音里说得最长的几句，给用户认人用。"""
+    segs = sorted((s for s in result["segments"] if s["speaker"] == speaker and len(s["text"]) >= min_len),
+                  key=lambda s: -len(s["text"]))
+    return [s["text"][:80] for s in segs[:n]]
+
+
+def summary() -> dict:
+    people = _load()
+    res = {r["name"]: r for r in _results()}
+    out = []
+    for p in people:
+        lines = []
+        for m in p.get("members", [])[:3]:
+            if m["recording"] in res:
+                lines += [f"{m['recording'][:16]} {m['speaker']}：{t}" for t in samples(res[m["recording"]], m["speaker"], 1)]
+        out.append(dict(id=p["id"], name=p.get("name"), recordings=len(p.get("members", [])),
+                        seconds=p.get("seconds"), samples=lines))
+    return dict(people=out, unnamed_recurring=[p["id"] for p in people if not p.get("name") and len(p.get("members", [])) > 1])
