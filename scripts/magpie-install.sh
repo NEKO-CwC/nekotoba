@@ -5,6 +5,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MAGPIE="$(command -v magpie || echo /Applications/magpie.app/Contents/MacOS/magpie)"
+SYNC="$HOME/.claude/skills/harness-sync/scripts/harness_sync.py"
+if [ ! -x "$MAGPIE" ]; then
+  # 没装 Magpie 的机器：命令照装，skill 直接放进 harness-sync 的库，再由它链接和同步
+  echo "== 命令"; uv tool install --python 3.12 --editable --reinstall .
+  echo "== skill（没有 Magpie，走 harness-sync）"
+  LIB="$HOME/.config/magpie/library/skills"
+  mkdir -p "$LIB/nekotoba" && rsync -a --delete --exclude .DS_Store skill/ "$LIB/nekotoba/"
+  python3 "$SYNC" link
+  echo "装好了。推到别的电脑：python3 $SYNC status，看过再 sync（删 skill 要加 --prune）。"
+  exit 0
+fi
 LIBRARY="$HOME/.config/magpie/library/skills/nekotoba"
 OLD="$HOME/.config/magpie/library/skills/voicememo"
 
