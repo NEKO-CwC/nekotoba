@@ -12,8 +12,10 @@ HOST = os.environ.get("NEKOTOBA_HOST", "0.0.0.0")
 PORT = int(os.environ.get("NEKOTOBA_PORT", "8765"))
 TIMEZONE = os.environ.get("NEKOTOBA_TIMEZONE", "Asia/Shanghai")
 
-# WebDAV：原始录音、文字稿、词表都存在这里（和 voicememo 共用 voicememo/ 目录）。没配就只存在本地。
+# WebDAV：原始录音、文字稿、词表、人表都存在 nekotoba/ 下（和 voicememo 客户端共用）。没配就只存在本地。
+# 服务最好用一个只能看到 nekotoba/ 的账户：那时它的根就是 nekotoba/，DAV_ROOT 留空；
+# 用能看到整个盘的账户时 DAV_ROOT 写 nekotoba。
 DAV_URL = os.environ.get("NEKOTOBA_DAV_URL", "")
 DAV_USER = os.environ.get("NEKOTOBA_DAV_USER", "")
 DAV_PASSWORD = os.environ.get("NEKOTOBA_DAV_PASSWORD", "")
-DAV_ROOT = os.environ.get("NEKOTOBA_DAV_ROOT", "voicememo")
+DAV_ROOT = os.environ.get("NEKOTOBA_DAV_ROOT", "")

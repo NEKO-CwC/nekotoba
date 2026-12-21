@@ -32,7 +32,7 @@ server = MCPServer(
     "nekotoba",
     instructions=(
         "Local transcription service (Qwen3-ASR + voiceprint diarization) on the user's Windows GPU box. "
-        "Transcripts, raw audio, the glossary and the people list live in the user's WebDAV (voicememo/). "
+        "Transcripts, raw audio, the glossary and the people list live in the user's WebDAV (nekotoba/). "
         "Read the nekotoba skill before using these tools. Times are Beijing time."
     ),
 )
@@ -181,7 +181,7 @@ def glossary(
     term: str | None = None,
     note: str | None = None,
 ) -> dict:
-    """The glossary fed to the ASR (names, organisations, products, jargon). Stored in WebDAV voicememo/glossary.yaml.
+    """The glossary fed to the ASR (names, organisations, products, jargon). Stored in WebDAV nekotoba/glossary.yaml.
     New terms apply to the next transcription; use retranscribe to redo old recordings."""
     items, src = store.load_glossary()
     if action == "list":

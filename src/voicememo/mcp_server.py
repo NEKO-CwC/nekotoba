@@ -26,8 +26,8 @@ from .tingwu import Tingwu, TingwuError
 server = MCPServer(
     "voicememo",
     instructions=(
-        "Voice Memos on this Mac → Tingwu transcripts, kept byte-exact in the user's WebDAV (voicememo/raw), "
-        "with notes organised in voicememo/content. Read the voicememo skill before uploading or organising. "
+        "Voice Memos on this Mac → Tingwu transcripts, kept byte-exact in the user's WebDAV (nekotoba/raw), "
+        "with notes organised in nekotoba/content. Read the voicememo skill before uploading or organising. "
         "Times are Beijing time."
     ),
 )
@@ -175,7 +175,7 @@ def content(
     dry_run: Annotated[bool, Field(description="push: only show what would change")] = False,
     discard: Annotated[bool, Field(description="pull: drop local changes that were not pushed")] = False,
 ) -> dict[str, Any]:
-    """The free-form notes area voicememo/content (how it is organised: the voicememo skill and content/README.md). list, read, write or delete one file; an existing file is only replaced or deleted when expect is its current version, so no one's edit is lost. pull copies all of it to a local folder for a big reorganisation; push sends the local changes back, and refuses if the remote changed after the pull."""
+    """The free-form notes area nekotoba/content (how it is organised: the voicememo skill and content/README.md). list, read, write or delete one file; an existing file is only replaced or deleted when expect is its current version, so no one's edit is lost. pull copies all of it to a local folder for a big reorganisation; push sends the local changes back, and refuses if the remote changed after the pull."""
     store = Content(ops.open_dav(C.load()))
     local = Path(dir).expanduser() if dir else C.HOME / "content"
     if action == "list":

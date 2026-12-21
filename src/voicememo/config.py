@@ -31,7 +31,7 @@ class Config:
     min_seconds: float = 3.0  # 更短的录音跳过
     dav_url: str = ""  # 例如 https://dav.example.com/dav/
     dav_user: str = "dav"
-    dav_root: str = "voicememo"  # 下面有 raw/ 和 content/
+    dav_root: str = "nekotoba"  # 下面有 raw/、content/，以及 nekotoba 服务写的 transcripts/、glossary.yaml、people/
     # 跑 browser-sessions 的机器的地址，SSH 用。写 IP 比写短名字稳：有的代理软件会把短名字解析成 198.18.x.x 的假地址。
     sessions_host: str = ""
     sessions_namespace: str = "browser-sessions"

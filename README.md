@@ -20,7 +20,7 @@
 
 ```
 Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）              WebDAV
- voicememo ──── 上传录音 ────▶  nekotoba 容器（一个端口）                     voicememo/
+ voicememo ──── 上传录音 ────▶  nekotoba 容器（一个端口）                     nekotoba/
                                  HTTP：上传、任务、结果                         raw/          原始录音，只增不改
                                  MCP：给 agent                                  transcripts/  本地文字稿（含声纹）
                                  worker：唯一碰显卡的线程，一次一条 ──写──▶      glossary.yaml 词表
@@ -53,10 +53,10 @@ Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）    
 
 ## 存在哪里
 
-WebDAV 的 `voicememo/` 下（和 voicememo 客户端共用，原有的 `raw/`、`content/` 不动）：
+WebDAV 的 `nekotoba/` 下（和 voicememo 客户端共用；听悟时期的 `raw/`、`content/` 原样在里面）：
 
 ```
-voicememo/
+nekotoba/
   raw/2026/12/2026-12-21_1433_标题_0b9f3c2a.m4a          原始录音，只增不改
   raw/2026/11/2026-11-30_2318_标题_0b9f3c2a.docx         听悟时期的原文，照旧可读
   transcripts/2026/12/2026-12-21_1433_标题_0b9f3c2a.json  本地文字稿：逐词时间、说话人、各人的平均声纹、模型和词表版本
@@ -66,6 +66,7 @@ voicememo/
 
 - 原始录音留着，是为了词表变好之后能重转旧录音。重转会覆盖 `transcripts/` 里的同名文件；文件里写明用的是哪版词表。
 - 文件名规则和 voicememo 一样：北京时间、末尾 8 位是录音 ID 的前 8 位。
+- **两个账户**：服务用一个只能看到 `nekotoba/` 的账户（OpenList 里基本路径设成 `/nekotoba`，`.env` 里 `NEKOTOBA_DAV_ROOT` 留空）；Mac 上的 voicememo 可以继续用原来的账户（`dav_root` 默认就是 `nekotoba`）。服务开着端口，被攻破时丢的只是这一个目录，不会连带同一个盘上的其他同步数据。
 
 ## 词表
 
@@ -152,10 +153,10 @@ uv run --python 3.12 --with pytest --with pyyaml --with numpy --with scipy --wit
 
 ### 存在哪里
 
-WebDAV（OpenList 的 `dav` 账户）下的 `voicememo/`：
+WebDAV 下的 `nekotoba/`（`config.toml` 里的 `dav_root`，默认就是它）：
 
 ```
-voicememo/
+nekotoba/
   raw/2026/11/2026-11-30_2318_标题_0b9f3c2a.docx          听悟导出的原文，只增不改
   raw/2026/12/2026-12-09_1433_标题_a9c07413.docx          视频任务的原文，听悟截的图嵌在里面
   raw/2026/12/2026-12-09_1433_标题_a9c07413.frames.json   视频任务的画面清单：每张图的时间和听悟的摘要
