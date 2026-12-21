@@ -1,4 +1,4 @@
-# 把一个密钥写进 .env：提示输入两次（不显示），不经过命令行参数、不落别的文件。
+﻿# 把一个密钥写进 .env：提示输入两次（不显示），不经过命令行参数、不落别的文件。
 # 写的是 NEKOTOBA_DAV_PASSWORD 时，写完用 .env 里的地址、账户连一次 WebDAV，报 HTTP 状态和看到几项。
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\set-secret.ps1 NEKOTOBA_DAV_PASSWORD
