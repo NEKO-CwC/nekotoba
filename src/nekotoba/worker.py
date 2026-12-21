@@ -86,7 +86,8 @@ def retry_dav() -> None:
             j = store.get_job(j["id"])
             j["meta"]["dav_error"] = "旧版本记成失败"
         if j["status"] == "done" and j["meta"].get("dav_error"):
-            push_dav(j)
+            note = push_dav(j)
+            store.update(j["id"], progress=f"完成；{note}")
 
 
 def loop() -> None:

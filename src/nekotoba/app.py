@@ -238,7 +238,10 @@ class Auth:
 
 
 def build():
+    # 回普通 JSON、不保持会话：用不到服务器主动推送；本机代理转发 SSE 流时 Claude Code 的版本探测会超时（2026-12-21）
     app = server.streamable_http_app(
+        json_response=True,
+        stateless_http=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         max_request_body_size=16 * 1024**2,
     )
