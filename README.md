@@ -129,7 +129,7 @@ docker compose up -d --build      # restart: unless-stopped
 docker compose logs -f
 ```
 
-镜像构建时要能连上 PyPI（默认用阿里云镜像，`--build-arg PIP_INDEX_URL=…` 可改）、download.pytorch.org 和 GitHub；运行时只连 WebDAV。
+镜像构建时要能连上 PyPI（默认官方源；2026-12-21 实测那台机器上官方源约 4 MB/s、阿里云镜像只有 22 kB/s，`--build-arg PIP_INDEX_URL=…` 可改）、download.pytorch.org 和 GitHub；运行时只连 WebDAV。
 
 - WebDAV 密码不要手写进 `.env`：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\set-secret.ps1 NEKOTOBA_DAV_PASSWORD`，提示输入、不显示，写完用这个账户连一次 WebDAV。从 Mac 经 SSH 运行要加 `ssh -t`。
 - 从 Mac 经 SSH 操作 compose，用 `scripts\dc.ps1` 代替 `docker compose`（参数一样，如 `scripts\dc.ps1 up -d`）。直接用 `docker compose` 会报 "A specified logon session does not exist"：docker 会去 Windows 凭据管理器取登录信息，SSH 会话里取不到。

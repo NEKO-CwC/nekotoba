@@ -1,7 +1,7 @@
 # nekotoba：本地转写服务（Qwen3-ASR + 声纹分人）。模型不进镜像，从 /models 只读挂进来。
 FROM python:3.12-slim-bookworm
 
-ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ARG PIP_INDEX_URL=https://pypi.org/simple/
 ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
