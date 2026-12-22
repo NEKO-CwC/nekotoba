@@ -22,6 +22,7 @@ nekotoba 的 MCP（在 Mac 上是本机桥接 `voicememo nekotoba-mcp`：它以 
 | `search` | 在所有文字稿里找一个词或一句话，给出录音、段号、时间、说话人、片段 |
 | `glossary` | 词表：`list`、`add`（`term`，可带 `note`）、`remove`。下一次转写起生效 |
 | `retranscribe` | 用服务上留着的音频把一条录音重新排队转写（比如加了词之后） |
+| `meeting` | 正在开的会：`now` 看谁说了什么（`lines` 定稿，`drafts` 最近十来秒、还会变；`last_seconds` 只看最近几秒）；`name` 告诉它“新人1”是谁（只在用户说了是谁时用）。开会和散会在 Mac 上用 `voicememo meet "名字" --with 张三 李四` |
 | `people` | 人表：`list` 列出跨录音认出来的每个人（在哪些录音里、对应哪个 S 号、说了多少、几句原话）；`name` 给一个人填名字（`person="P3"`、`display_name`）；`rebuild` 用全部文字稿重新聚一遍 |
 
 voicememo 的 MCP（只在那台 Mac 上）：

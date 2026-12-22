@@ -5,7 +5,9 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      CUDA_VISIBLE_DEVICES: ${GPU_UUID}
+      # vLLM 只认数字编号，不认 UUID。按 PCI 顺序数，和 nvidia-smi 的编号一致；启动时会核对卡名，数错了不干活
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: ${GPU_INDEX:-0}
       NEKOTOBA_MODELS: /models
       NEKOTOBA_DATA: /data
     ports:

@@ -11,14 +11,15 @@ ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
     NEKOTOBA_SPEAKERLAB=/opt/3D-Speaker
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
+ && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl gcc g++ \
  && rm -rf /var/lib/apt/lists/*
 
-# 最大、最少变的一层放最前：改代码不会重下 torch。
-RUN pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128 \
-      --extra-index-url ${PIP_INDEX_URL}
+# 最大、最少变的一层放最前：改代码不会重下 torch。vLLM 0.14.0 钉着 torch 2.9.1（PyPI 上的就是 cu128），
+# 也是 qwen-asr 0.0.6 要的那个版本。vLLM 启动时要现编一点代码，所以上面装了 gcc。
+RUN pip install vllm==0.14.0 torchaudio==2.9.1
 
-RUN pip install qwen-asr==0.0.6 audioread==3.1.0 scipy scikit-learn soundfile pyyaml
+RUN pip install qwen-asr==0.0.6 audioread==3.1.0 scipy scikit-learn soundfile pyyaml \
+ && pip install --no-deps silero-vad==6.3
 
 # 3D-Speaker 的 speakerlab（CAM++、ERes2NetV2 的官方实现），钉在实验用过的那个提交。
 ARG SPEAKER_REF=065629c313eaf1a01c65c640c46d77e61e9607b4

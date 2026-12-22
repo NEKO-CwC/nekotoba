@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -126,6 +127,41 @@ def rebuild() -> dict:
     people = assign_ids(cluster(entries_from(_results())), _load())
     saved = _save(people)
     return dict(saved=saved, people=len(people), recurring=sum(len(p["members"]) > 1 for p in people))
+
+
+def voices() -> list[dict]:
+    """每个人的平均声纹：[{id, name, vec}]，开会认人用。算一次要读所有文字稿，所以按人表的内容存一份。"""
+    people = [p for p in _load() if p.get("members")]
+    want = hashlib.sha256(json.dumps([[p["id"], [[m["recording"], m["speaker"]] for m in p["members"]]] for p in people]).encode()).hexdigest()
+    cache = Path(store.DATA) / "people_voices.json"
+    vec: dict[str, list[float]] = {}
+    if cache.exists():
+        c = json.loads(cache.read_text(encoding="utf-8"))
+        vec = c["vec"] if c.get("of") == want else {}
+    if not vec:
+        by = {(e["recording"], e["speaker"]): e for e in entries_from(_results())}
+        for p in people:
+            es = [by[k] for k in ((m["recording"], m["speaker"]) for m in p["members"]) if k in by]
+            if es:  # 一条录音最多按 5 分钟算，免得一条很长的把别的都盖住
+                vec[p["id"]] = [round(float(x), 5) for x in _l2(sum(_l2(np.asarray(e["vec"])) * min(e["seconds"], 300) for e in es))]
+        cache.write_text(json.dumps(dict(of=want, vec=vec)), encoding="utf-8")
+    return [dict(id=p["id"], name=p.get("name"), vec=np.asarray(vec[p["id"]], dtype=np.float32)) for p in people if p["id"] in vec]
+
+
+def learn(recording: str, names: dict[str, str]) -> dict[str, str]:
+    """开会时他说过哪个声音是谁（S 号 → 名字），会后整场转完，记进人表。已经有名字的不改，只报出来。"""
+    rebuild()
+    people, out = _load(), {}
+    for p in people:
+        for m in p.get("members", []):
+            n = names.get(m["speaker"]) if m["recording"] == recording else None
+            if n and not p.get("name"):
+                p["name"], out[p["id"]] = n, n
+            elif n and p["name"] != n:
+                out[p["id"]] = f"人表里是 {p['name']}，这场会里说是 {n}，没有改"
+    if out:
+        _save(people)
+    return out
 
 
 def set_name(pid: str, name: str) -> dict:

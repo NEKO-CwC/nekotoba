@@ -23,11 +23,11 @@ Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）    
  voicememo ──── 上传录音 ────▶  nekotoba 容器（一个端口）                     nekotoba/
                                  HTTP：上传、任务、结果                         raw/          原始录音，只增不改
                                  MCP：给 agent                                  transcripts/  本地文字稿（含声纹）
-                                 worker：唯一碰显卡的线程，一次一条 ──写──▶      glossary.yaml 词表
+                                 转整条录音：一次一条；开会：每 5 秒一轮 ──写──▶      glossary.yaml 词表
  agent（任何机器）◀──── MCP ────┘ 只看得到指定的那张卡                          people/people.yaml 人表
 ```
 
-- 一个容器。worker 是里面唯一碰显卡的线程，任务排在 SQLite 里一条一条跑，同一时间只装一个大模型。
+- 一个容器，两条线：转整条录音（任务排在 SQLite 里，一次一条）和开会（一次一场，见下）。显卡怎么分见“显卡和显存”。
 - 语音备忘录只在 Mac 上，所以 Mac 上的 voicememo 负责把录音送过来；别的事都在服务里。
 - WebDAV 是唯一的真相；容器的数据卷里只有任务记录、待处理音频和结果缓存，丢了能重建。
 
@@ -37,7 +37,7 @@ Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）    
 |---|---|---|
 | 宿主 | Windows 11，Docker Desktop（WSL2 后端） | 显卡在这台机器上 |
 | 显卡 | 只用一张卡（按 UUID 指定，例：RTX A2000 6 GB） | 另一张卡留给别的用途 |
-| 镜像 | `python:3.12-slim` + torch 2.8（cu128）+ ffmpeg | Linux 里不用再打 Windows 上那些补丁 |
+| 镜像 | `python:3.12-slim` + vLLM 0.14（torch 2.9，cu128）+ ffmpeg | Linux 里不用再打 Windows 上那些补丁 |
 | 模型 | Qwen3-ASR-1.7B、Qwen3-ForcedAligner-0.6B、CAM++、ERes2NetV2 | 实验选定；不装慢三倍、会切句的 MOSS，也不装字粗的 FunASR |
 | 服务 | MCP 官方 Python SDK 的 streamable HTTP，HTTP 接口挂在同一个应用上 | 一个端口，HTTP 给客户端，MCP 给 agent |
 | 任务 | SQLite 队列，一个 worker 线程 | 只有一张卡、一次一个模型，用不上 Redis/Celery |
@@ -46,12 +46,34 @@ Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）    
 
 ## 显卡和显存
 
-- **超了显存不报错。** Windows 驱动在物理显存用满时会悄悄借内存，慢四五十倍。WSL2 里的 CUDA 走的是同一个驱动，所以容器里在代码里设上限（`NEKOTOBA_VRAM_CAP_MB`，默认 5500）。
+- **超了显存不报错。** Windows 驱动在物理显存用满时会悄悄借内存，慢四五十倍。WSL2 里的 CUDA 走的是同一个驱动，所以容器里在代码里设上限（见 `.env.example`）。
 - **WSL 里 CUDA 报的"空闲"不是上限。** 它报的是 Windows 给每个进程的预算（6 GB 的卡约 5 GB），不扣别的进程用掉的。2026-12-22 在 A2000 上实测：报到 0 以后还能满速（约 240 GB/s）多用约 0.5 GB，物理显存（约 5.87 GB）满了才掉到 6 GB/s。驱动改成 MCDM 也一样，所以留在 WDDM。
-- **写字一次送两块**（`NEKOTOBA_ASR_BATCH`，默认 2）。一次一块时，每写一个字都要从 CPU 发几百个小任务，一个核跑满、显卡只用三成；两块快 1.6 倍，四块超显存。
-- **写字模型和对时间模型放不进同一块 6 GB**，分两趟装载：先写完整条的字，卸下，再对时间。
-- **一次一个模型。** 显卡线程串行跑；写 WebDAV 在另一个线程，不挡下一条（一条 20 到 36 分钟的录音要写三四分钟）。
+- **谁在卡上**（`gpu.py`）：
+
+  | | 平时、开会时 | 转整条录音，轮到对时间时 |
+  |---|---|---|
+  | 写字：Qwen3-ASR，vLLM，权重压到 8 位 | 3.6 GB，一直在 | 整个关掉，用完再装（一分钟左右） |
+  | 声纹：两个小模型 | 不到 0.7 GB，一直在 | 一直在 |
+  | 对时间：Qwen3-ForcedAligner | 不在 | 约 3.4 GB，跑完进程就退出 |
+
+- **写字用 vLLM，不用 transformers。** transformers 每写一个字都要从 CPU 发几百个小任务，一个核跑满、显卡只用三成，约 5 倍实时；vLLM 约 54 倍。压到 8 位和不压只差 1% 的字，66 处考题写对的不比原来少。压到 4 位会变 9% 的字，没用。
+- **写字和对时间各是一个进程**，关掉显存才真的还回去。试过不行的：vLLM 的睡眠模式，睡着还占 3.1 GB；对时间放在主进程里，队列空了 3.4 GB 也不还。
+- **开会优先。** 会一开，旧录音停在原地等；正在对时间就打断，把写字的装回来，散会再接着转。
+- 写 WebDAV 在另一个线程，不挡下一条。
 - 启动时断言"只看得到一张卡、名字里有 `NEKOTOBA_GPU_MATCH`"，不对就不干活，`/health` 会报出来。
+
+## 开会
+
+`voicememo meet "周会" --with 张三 李四`：Mac 收麦克风，服务每 5 秒出一次"谁说了什么"，Ctrl-C 散会。
+
+- **一轮**（`meeting.py`）：找停顿 → 算声纹和名单比 → 在停顿和换人处切开 → 写字。声音收齐到出字，中位 1.1 秒，最慢 1.3 秒（2026-12-22，A2000，写字模型在卡上时）。写字模型不在卡上就开会，要先等它装好，约一分钟，期间的声音照收，装好后一次补上。
+- **定稿和草稿**：最近 10 秒是草稿，每轮连着新声音整体重写；更早的定稿，字不再变。死切 5 秒，66 处考题只写对 19 处；这样做写对 38 处，和整段转写（37 处）一样。
+- **停顿只决定在哪切**，不拿来丢声音；丢了会少一成的字。
+- **名单**：`--with` 给名字，声纹从人表里取。人表里没有的，开口后先叫"新人1"，告诉它是谁以后，前面的话一起改过来。多报几个没来的人不影响。
+- **认人的准头**：和整场转写比，名单齐全时一致 90%；不到一秒的插话认不准，会并给旁边的人。会后以整场重算的为准。
+- **散会后**整场当成一条普通录音重算，开会时说过的名字记进人表（已经有名字的不改）。
+- **不丢声音**：Mac 本机存一份，网断了从断的地方补送；服务中途重启，没开完的那场会当成录音转掉。
+- **以后的功能怎么接**：读 `GET /meetings/{id}/events?after=N`。每条记录有连续的 `seq`：`line` 定稿一句、`draft` 当前草稿、`newcomer` 听到生人、`name` / `speaker` 改名和更正、`problem` 出了什么事、`end` 散会。
 
 ## 存在哪里
 
@@ -101,6 +123,13 @@ POST /recordings                 multipart：file，可选 name / title / record
 GET  /jobs                       最近的任务
 GET  /jobs/{id}                  一个任务（id 也可以是录音名）
 GET  /jobs/{id}/transcript       文字稿 JSON
+
+POST /meetings                   {title, people:[名字…]} 开始一场会（一次一场），回 id
+POST /meetings/{id}/audio?at=N   16 kHz 单声道 16 位的原始声音；at 是从第几个采样点开始，重发不会重复
+GET  /meetings/{id}?last=60      现在的样子：定稿、草稿、有谁、延迟；id 写 now 就是正在开的
+GET  /meetings/{id}/events?after=N&wait=20   第 N 条之后的记录，没有就等着
+POST /meetings/{id}/name         {who:"新人1", name:"张三"}
+POST /meetings/{id}/end          散会，整场排队重算
 ```
 
 ```bash
@@ -108,7 +137,7 @@ curl -H "Authorization: Bearer $NEKOTOBA_TOKEN" -F file=@会议.m4a -F title=周
      -F recorded_at=2026-12-21T14:33:00+08:00 http://<服务地址>:8765/recordings
 ```
 
-MCP（`http://<服务地址>:8765/mcp`，streamable HTTP，同样带令牌；回普通 JSON、不保持会话）：`status`、`transcripts`、`fetch`、`search`、`glossary`、`retranscribe`、`people`。
+MCP（`http://<服务地址>:8765/mcp`，streamable HTTP，同样带令牌；回普通 JSON、不保持会话）：`status`、`transcripts`、`fetch`、`search`、`glossary`、`retranscribe`、`people`、`meeting`。
 
 Mac 上给 Claude Code、Codex 登记的是本机桥接 `voicememo nekotoba-mcp`（stdio），不是这个地址：它把请求原样转给 `/mcp`，令牌每次从钥匙串取，不写进任何 MCP 配置（harness-sync 会把 MCP 配置明文同步到各台电脑）。直接登记 HTTP 地址在开着 Clash TUN 的 Mac 上连不上：走代理时 Clash 的直连绑在物理网卡上，到不了 Tailscale；不走代理时 Claude Code 自带的网络层报 EBADF（2026-12-21）。
 

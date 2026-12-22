@@ -397,6 +397,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true", help="服务上已有同名的也重转")
     sp.add_argument("--login", action="store_true", help="把 nekotoba 的令牌存进钥匙串（提示输入，不回显）")
 
+    sp = sub.add_parser("meet", help="开会：收麦克风，边开边看谁说了什么（nekotoba 服务）；Ctrl-C 散会")
+    sp.add_argument("title", nargs="?", default="会议", help="会议名字")
+    sp.add_argument("--with", dest="people", nargs="+", default=[], metavar="名字", help="参会的人；不写就拿人表里所有有名字的人来比")
+    sp.add_argument("--mic", help="用哪个麦克风（编号或名字，见 --mics）；默认用系统的")
+    sp.add_argument("--mics", action="store_true", help="列出麦克风")
+    sp.add_argument("--file", help="不收麦克风，把一条录音按原速放一遍（试用）")
+    sp.add_argument("--resend", action="store_true", help="补送上次断线留在本机的会议录音")
+
     sub.add_parser("mcp", help="以 MCP 服务器方式运行（stdio），给 Claude Code、Codex 用")
     sub.add_parser("nekotoba-mcp", help="本机桥接：以 stdio MCP 方式把请求转给 nekotoba 服务（令牌从钥匙串取）")
     return p
@@ -424,6 +432,16 @@ def cmd_send(args, cfg: C.Config) -> int:
     return 1 if bad else 0
 
 
+def cmd_meet(args, cfg: C.Config) -> int:
+    from . import meet, send
+
+    if args.mics:
+        return meet.mics()
+    if args.resend:
+        return meet.resend(send.server_url(cfg), send.token())
+    return meet.run(cfg, args.title, args.people, args.mic, args.file)
+
+
 def cmd_nekotoba_mcp(args, cfg: C.Config) -> int:
     from . import nekotoba_bridge
 
@@ -433,7 +451,7 @@ def cmd_nekotoba_mcp(args, cfg: C.Config) -> int:
 COMMANDS = {
     "scan": cmd_scan, "status": cmd_status, "archive": cmd_archive, "pull": cmd_pull, "import": cmd_import,
     "fetch": cmd_fetch, "search": cmd_search, "content": cmd_content, "storage": cmd_storage, "session": cmd_session,
-    "mcp": cmd_mcp, "send": cmd_send, "nekotoba-mcp": cmd_nekotoba_mcp,
+    "mcp": cmd_mcp, "send": cmd_send, "meet": cmd_meet, "nekotoba-mcp": cmd_nekotoba_mcp,
 }
 
 

@@ -6,17 +6,26 @@ HTTP（给 Mac 上的 voicememo 和以后的跟会采集端）：
   GET  /jobs                最近的任务
   GET  /jobs/{id}           一个任务（id 也可以是名字）
   GET  /jobs/{id}/transcript
+开会（一次一场）：
+  POST /meetings                 {title, people:[名字…]}，回 id；写字模型不在卡上时 ready=false，约一分钟后好，声音可以先送
+  POST /meetings/{id}/audio?at=N  16 kHz 单声道 16 位的原始声音；at 是从第几个采样点开始，断了重发不会重复
+  GET  /meetings/{id}?last=60    现在的样子：定稿、草稿、有谁、延迟（id 写 now 就是正在开的）
+  GET  /meetings/{id}/events?after=N&wait=20  第 N 条之后的记录，没有就等；以后的功能接着这个读
+  POST /meetings/{id}/name       {who:"新人1", name:"张三"}
+  POST /meetings/{id}/end        散会，整场排队重算
 MCP（给 agent）：/mcp，streamable HTTP。
 """
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -27,6 +36,8 @@ from mcp.types import ToolAnnotations
 from . import people as P
 from . import settings as S
 from . import store, worker
+from .gpu import GPU
+from .live import LIVE
 
 server = MCPServer(
     "nekotoba",
@@ -50,7 +61,8 @@ async def health(request: Request):
     st = worker.STATE
     ok = st["gpu"] is not None and not st["gpu_error"]
     return JSONResponse(
-        dict(ok=ok, gpu=st["gpu"], gpu_error=st["gpu_error"], running=st["current"], jobs=store.counts(), dav=bool(store.dav())),
+        dict(ok=ok, gpu=st["gpu"], gpu_error=st["gpu_error"], running=st["current"], jobs=store.counts(), dav=bool(store.dav()),
+             writer=GPU.state, meeting=LIVE.now.id if LIVE.now and not LIVE.now.ended else None),
         status_code=200 if ok else 503,
     )
 
@@ -94,6 +106,64 @@ async def job(request: Request):
 async def transcript(request: Request):
     r = store.load_result(store.get_job(request.path_params["jid"]))
     return JSONResponse(r if r else {"error": "还没有结果"}, status_code=200 if r else 404)
+
+
+# ---------------- 开会 ----------------
+
+def _meeting_route(path: str, method: str):
+    """没有这场会 → 404；说法不对 → 400，都带上原因。"""
+    def wrap(f):
+        async def g(request: Request):
+            try:
+                return JSONResponse(await f(request))
+            except KeyError:
+                return JSONResponse({"error": "没有这场会，或者它不是正在开的这场"}, status_code=404)
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, status_code=400)
+        server.custom_route(path, methods=[method])(g)
+        return f
+    return wrap
+
+
+@_meeting_route("/meetings", "POST")
+async def meeting_start(request: Request):
+    b = await request.json()
+    return await run_in_threadpool(LIVE.start, str(b.get("title") or "会议"), b.get("people"))
+
+
+@_meeting_route("/meetings/{mid}/audio", "POST")
+async def meeting_audio(request: Request):
+    at = request.query_params.get("at")
+    data = await request.body()
+    return dict(received=await run_in_threadpool(LIVE.push, request.path_params["mid"], data, int(at) if at else None))
+
+
+@_meeting_route("/meetings/{mid}", "GET")
+async def meeting_now(request: Request):
+    last = request.query_params.get("last")
+    return dict(LIVE.get(request.path_params["mid"]).snapshot(float(last) if last else None), ready=GPU.ready.is_set(), gpu=GPU.state)
+
+
+@_meeting_route("/meetings/{mid}/events", "GET")
+async def meeting_events(request: Request):
+    m = LIVE.get(request.path_params["mid"])
+    after, wait = int(request.query_params.get("after", 0)), min(25.0, float(request.query_params.get("wait", 0)))
+    for _ in range(int(wait / 0.1)):
+        if m.seq > after or m.ended:
+            break
+        await asyncio.sleep(0.1)
+    return dict(events=m.events(after), ended=m.ended)
+
+
+@_meeting_route("/meetings/{mid}/name", "POST")
+async def meeting_name(request: Request):
+    b = await request.json()
+    return LIVE.get(request.path_params["mid"]).rename(str(b.get("who", "")).strip(), str(b.get("name", "")).strip())
+
+
+@_meeting_route("/meetings/{mid}/end", "POST")
+async def meeting_end(request: Request):
+    return await run_in_threadpool(LIVE.end, request.path_params["mid"])
 
 
 # ---------------- MCP ----------------
@@ -220,6 +290,28 @@ def people(
             return dict(error="要给 person 和 display_name")
         return P.set_name(person, display_name.strip())
     return P.summary()
+
+
+@server.tool()
+def meeting(
+    action: Annotated[Literal["now", "name"], Field(description="now: who said what so far; name: tell who a newcomer is")] = "now",
+    last_seconds: Annotated[float | None, Field(description="only the last N seconds; omit for the whole meeting")] = None,
+    who: Annotated[str | None, Field(description="for name: the label shown now, e.g. 新人1")] = None,
+    display_name: Annotated[str | None, Field(description="for name: the person's name, as the user said it")] = None,
+) -> dict:
+    """The meeting being recorded right now, updated every 5 seconds. `lines` are final; `drafts` (last ~10 s) may still change.
+    Start and end meetings from the Mac with `voicememo meet`. Name someone only when the user says who it is — never guess."""
+    m = LIVE.now
+    if m is None:
+        return dict(error="现在没有在开的会")
+    if action == "name":
+        if not who or not display_name:
+            return dict(error="要给 who 和 display_name")
+        try:
+            return m.rename(who, display_name.strip())
+        except ValueError as e:
+            return dict(error=str(e))
+    return m.snapshot(last_seconds)
 
 
 # ---------------- 启动 ----------------

@@ -1,4 +1,4 @@
-"""装模型、跑模型。全部在 worker 线程里用，同一时间只装一个大模型。
+"""读声音，转整条录音（写字、对时间），算声纹。显卡怎么分见 gpu.py。
 
 显存要在代码里设上限：Windows 驱动在显存不够时不报错，而是悄悄借内存、慢五十倍左右；
 WSL2 里的 CUDA 走的是同一个驱动，所以容器里一样。
@@ -6,7 +6,6 @@ WSL2 里的 CUDA 走的是同一个驱动，所以容器里一样。
 
 from __future__ import annotations
 
-import gc
 import os
 import subprocess
 import sys
@@ -52,12 +51,6 @@ def _cap(torch, mb: int) -> None:
     torch.cuda.set_per_process_memory_fraction(min(0.98, mb * 2**20 / total), 0)
 
 
-def _free(torch) -> None:
-    gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-
-
 def _patch_sdpa() -> None:
     """GQA 走 SDPA 时在部分平台上会退到吃显存的实现；把 K/V 展开走省显存的内核。只改运行时。"""
     try:
@@ -69,65 +62,37 @@ def _patch_sdpa() -> None:
 
 
 def transcribe(wav: np.ndarray, context: str, log=print) -> tuple[list[dict], list[list], dict]:
-    """Qwen3-ASR 写字（30 秒一块），再用 Qwen3-ForcedAligner 量每个词的时间。两个模型分两趟装。"""
-    import torch
-    from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
+    """转整条录音：写字（30 秒一块，一次送 8 块），再量每个词的时间。开会时停在原地等。"""
     from qwen_asr.inference.utils import split_audio_into_chunks
 
-    _patch_sdpa()
-    _cap(torch, S.VRAM_CAP_MB)
+    from .gpu import GPU, Interrupted
+
     st: dict = {}
     parts = split_audio_into_chunks(wav=wav, sr=SR, max_chunk_sec=30)
     t0 = time.time()
-    m = Qwen3ASRModel.from_pretrained(
-        os.path.join(S.MODELS, "Qwen", "Qwen3-ASR-1.7B"),
-        dtype=torch.bfloat16,
-        device_map="cuda:0",
-        attn_implementation="sdpa",
-        max_inference_batch_size=S.ASR_BATCH,
-        max_new_tokens=768,
-    )
-    m.processor.tokenizer.padding_side = "left"  # 几块一起生成时短的那块要在左边补齐
-    st["asr_load_s"] = round(time.time() - t0, 1)
-    st["asr_batch"] = S.ASR_BATCH
-    t0 = time.time()
-    chunks = []
-    B = max(1, S.ASR_BATCH)
-    for i in range(0, len(parts), B):
-        group = parts[i : i + B]
-        rs = m.transcribe(audio=[(w, SR) for w, _ in group], language=["Chinese"] * len(group), context=[context] * len(group))
-        for k, ((w, off), r) in enumerate(zip(group, rs), start=i):
-            chunks.append(dict(index=k, start=round(off, 3), end=round(off + len(w) / SR, 3), text=r.text))
-        if (i // B) % max(1, 10 // B) == 0:
-            log(f"写字 {min(i + B, len(parts))}/{len(parts)}")
+    chunks: list[dict] = []
+    for i in range(0, len(parts), 8):
+        GPU.wait_turn(log)
+        group = parts[i: i + 8]
+        for (w, off), text in zip(group, GPU.write([w for w, _ in group], context)):
+            chunks.append(dict(index=len(chunks), start=round(off, 3), end=round(off + len(w) / SR, 3), text=text))
+        log(f"写字 {len(chunks)}/{len(parts)}")
     st["asr_s"] = round(time.time() - t0, 1)
-    st["asr_peak_mb"] = round(torch.cuda.max_memory_reserved() / 2**20)
-    del m
-    _free(torch)
 
     t0 = time.time()
-    al = Qwen3ForcedAligner.from_pretrained(
-        os.path.join(S.MODELS, "Qwen", "Qwen3-ForcedAligner-0.6B"),
-        dtype=torch.bfloat16,
-        device_map="cuda:0",
-        attn_implementation="sdpa",
-    )
-    words, bad = [], 0
-    for (w, off), c in zip(parts, chunks):
-        if not c["text"].strip():
-            continue
+    spans = [(int(round(off * SR)), int(round(off * SR)) + len(w)) for w, off in parts]
+    while True:
+        GPU.wait_turn(log)
+        log("对时间")
         try:
-            for x in al.align(audio=(w, SR), text=c["text"], language="Chinese")[0]:
-                words.append([round(off + x.start_time, 3), round(off + x.end_time, 3), x.text])
-        except Exception as e:  # 一块对不上不拖垮整条
-            bad += 1
-            log(f"对时间失败 第 {c['index']} 块：{repr(e)[:160]}")
-    st["align_s"] = round(time.time() - t0, 1)
-    st["align_peak_mb"] = round(torch.cuda.max_memory_reserved() / 2**20)
-    st["align_failed_chunks"] = bad
-    del al
-    _free(torch)
-    return chunks, words, st
+            r = GPU.align(wav, spans, [c["text"] for c in chunks])
+            break
+        except Interrupted:  # 开会了：让出显卡，散会后重来（字已经写好，不用重写）
+            continue
+    for x in r["bad"]:
+        log(f"对时间失败 {x}")
+    st.update(align_s=round(time.time() - t0, 1), align_peak_mb=r["peak_mb"], align_failed_chunks=len(r["bad"]))
+    return chunks, r["words"], st
 
 
 EMBEDDERS = {
@@ -146,35 +111,54 @@ EMBEDDERS = {
 }
 
 
-def embed(wav: np.ndarray, ivs: list[tuple[float, float]], name: str, min_dur: float = 0.30) -> np.ndarray:
-    """3D-Speaker 官方的声纹模型，每个时间窗出一个 192 维单位向量；太短或算不出来的给全零。"""
+def load_embedder(name: str):
+    """3D-Speaker 官方的声纹模型，装上卡就一直留着。"""
     import torch
 
     if S.SPEAKERLAB not in sys.path:
         sys.path.insert(0, S.SPEAKERLAB)
-    from speakerlab.process.processor import FBank
     from speakerlab.utils.builder import dynamic_import
 
     cfg = EMBEDDERS[name]
-    _cap(torch, S.VRAM_CAP_MB)
     model = dynamic_import(cfg["obj"])(**cfg["args"])
-    state = torch.load(os.path.join(S.MODELS, cfg["dir"], cfg["ckpt"]), map_location="cpu", weights_only=True)
-    model.load_state_dict(state)
-    model = model.to("cuda:0").eval()
-    fbank = FBank(80, sample_rate=SR, mean_nor=True)
+    model.load_state_dict(torch.load(os.path.join(S.MODELS, cfg["dir"], cfg["ckpt"]), map_location="cpu", weights_only=True))
+    return model.to("cuda:0").eval()
+
+
+_FBANK = None
+
+
+def fbank(seg: np.ndarray):
+    global _FBANK
+    import torch
+
+    if _FBANK is None:
+        if S.SPEAKERLAB not in sys.path:
+            sys.path.insert(0, S.SPEAKERLAB)
+        from speakerlab.process.processor import FBank
+
+        _FBANK = FBank(80, sample_rate=SR, mean_nor=True)
+    return _FBANK(torch.from_numpy(np.ascontiguousarray(seg)).to("cuda:0").unsqueeze(0))
+
+
+def embed(wav: np.ndarray, ivs: list[tuple[float, float]], name: str, min_dur: float = 0.30) -> np.ndarray:
+    """整条录音分人用：每个时间窗出一个 192 维单位向量；太短或算不出来的给全零。开会时停在原地等。"""
+    import torch
+
+    from .gpu import GPU
+
+    model, lock = GPU.embedder(name)
     out = np.zeros((len(ivs), 192), dtype=np.float32)
-    with torch.inference_mode():
-        for k, (s, e) in enumerate(ivs):
-            seg = wav[max(0, int(round(s * SR))) : min(len(wav), int(round(e * SR)))]
-            if len(seg) < min_dur * SR:
-                continue
-            try:
-                x = torch.from_numpy(np.ascontiguousarray(seg)).to("cuda:0").unsqueeze(0)
-                v = model(fbank(x).unsqueeze(0)).squeeze(0).float().cpu().numpy()
-            except Exception:
-                continue
-            if np.all(np.isfinite(v)):
-                out[k] = v / max(float(np.linalg.norm(v)), 1e-12)
-    del model
-    _free(torch)
+    for k, (s, e) in enumerate(ivs):
+        GPU.wait_turn()
+        seg = wav[max(0, int(round(s * SR))) : min(len(wav), int(round(e * SR)))]
+        if len(seg) < min_dur * SR:
+            continue
+        try:
+            with lock, torch.inference_mode():
+                v = model(fbank(seg).unsqueeze(0)).squeeze(0).float().cpu().numpy()
+        except Exception:
+            continue
+        if np.all(np.isfinite(v)):
+            out[k] = v / max(float(np.linalg.norm(v)), 1e-12)
     return out

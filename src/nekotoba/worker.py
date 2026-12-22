@@ -1,4 +1,4 @@
-"""两个线程。显卡线程：从队列里一条一条取，写字 → 对时间 → 声纹 → 分人 → 存本地。
+"""转整条录音的两个线程（开会见 live.py）。显卡线程：从队列里一条一条取，写字 → 对时间 → 声纹 → 分人 → 存本地。
 WebDAV 线程：显卡线程转完一条就交过来，这边写原始录音和文字稿。
 
 写 WebDAV 不放在显卡线程里：一条 20 到 36 分钟的录音要写三四分钟，放在一起时显卡这段时间一直空着，
@@ -15,6 +15,7 @@ import traceback
 from . import diarize as D
 from . import models as M
 from . import store
+from .gpu import GPU
 
 STATE = {"gpu": None, "gpu_error": None, "current": None}
 _DAV_Q: queue.Queue[str] = queue.Queue()
@@ -51,7 +52,7 @@ def run_one(job: dict) -> None:
         meta=job["meta"],
         duration_s=round(dur, 2),
         transcribed_at=store.now(),
-        models=dict(asr="Qwen3-ASR-1.7B", aligner="Qwen3-ForcedAligner-0.6B", voiceprint=["campplus", "eres2netv2"]),
+        models=dict(asr="Qwen3-ASR-1.7B（vLLM，FP8）", aligner="Qwen3-ForcedAligner-0.6B", voiceprint=["campplus", "eres2netv2"]),
         params=D.PARAMS,
         glossary=dict(terms=len(terms), sha=gsha, source=gsrc),
         chunks=chunks,
@@ -70,6 +71,15 @@ def run_one(job: dict) -> None:
         meta=json.dumps(meta, ensure_ascii=False),
     )
     _DAV_Q.put(jid)
+    if job["meta"].get("meeting"):
+        from .live import learn_names
+
+        try:
+            learned = learn_names(job, result)
+            if learned:
+                print(f"从这场会里记住的名字：{learned}", flush=True)
+        except Exception as e:  # 字已经转好了，名字没记上不算失败
+            print(f"这场会里的名字没记进人表：{e}", flush=True)
 
 
 def push_dav(job: dict, result: dict | None = None) -> str:
@@ -111,7 +121,20 @@ def loop() -> None:
     except Exception as e:
         STATE["gpu_error"] = str(e)
         return  # 卡不对就不干活；/health 会报出来
+    GPU.start_writer()
+    GPU.load_voiceprints()
     store.requeue_running()
+    from . import people
+    from .live import LIVE
+
+    for name in LIVE.recover():
+        print(f"上次没开完的会 {name}，已经当成录音排队转", flush=True)
+    try:
+        import qwen_asr.inference.utils  # noqa: F401  先装进来：第一次要二十来秒，别等到转第一条时才装
+
+        people.voices()  # 先算好放着，开会时不用等
+    except Exception as e:
+        print(f"没有预先准备好（用到时再说）：{e}", flush=True)
     while True:
         job = store.claim_next()
         if not job:
