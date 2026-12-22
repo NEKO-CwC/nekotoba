@@ -54,8 +54,8 @@ def run_one(job: dict) -> None:
     before = [j for j in store.list_jobs(100000) if j["name"] == job["name"] and j["id"] != jid and j["status"] == "done"]
     old = store.load_result(before[0]) if before else None
     voices = old["voiceprints"] if old and (old.get("models") or {}).get("voiceprint") == VOICEPRINT else {}
-    path, C, ids = D.refit(us, E, voices, old["words"]) if voices else (*D.fit(us, E, **D.PARAMS), None)
-    res = D.assemble(chunks, words, toks, text, starts, us, path, C, ids)
+    path, C = D.refit(us, E, voices, old["words"]) if voices else D.fit(us, E, **D.PARAMS)
+    res = D.assemble(chunks, words, toks, text, starts, us, path, C, list(voices) or None)
     st["total_s"] = round(time.time() - t_all, 1)
     result = dict(
         format="nekotoba.transcript/1",

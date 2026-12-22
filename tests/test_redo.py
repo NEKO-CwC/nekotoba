@@ -48,8 +48,8 @@ def test_redo_does_not_count_people_again():
     b = 0.72 * A + (1 - 0.72**2) ** 0.5 * D.l2(B - (B @ A) * A)  # 和 A 的相似度 0.72
     us, E = units((A, 15), (b, 15), (A, 15), (b, 15))
     assert len(set(D.fit(us, E, **D.PARAMS)[0])) == 2
-    path, C, ids = D.refit(us, E, {"S1": D.l2(A + b)}, [])
-    assert set(path) == {0} and ids == ["S1"] and np.allclose(C[0], D.l2(A + b))
+    path, C = D.refit(us, E, {"S1": D.l2(A + b)}, [])
+    assert set(path) == {0} and np.allclose(C, D.l2(A + b))
     assert list(D.refit(us, E, {"S1": A, "S2": b}, [])[0][[0, 20, 40, 50]]) == [0, 1, 0, 1]
     assert len(D.refit([], np.zeros((0, 384)), {"S1": A}, [])[0]) == 0
 
@@ -106,19 +106,12 @@ def test_someone_left_out_keeps_the_number(service):
     assert [s["speaker"] for s in r["segments"]] == ["S1", "S2", "S3"]
 
 
-def test_a_voice_the_last_version_missed_gets_its_own_number(service):
-    service((A, 12), (None, 11), (B, 9))
-    r = result(service((A, 12), (None, 8), (voice(4), 3), (B, 9)))  # 只有几句（5 秒）：不另立
-    assert {s["speaker"] for s in r["segments"]} == {"S1", "S2"}
-    r = result(service((A, 12), (voice(3), 8), (None, 3), (B, 9)))  # 上一版漏了话，漏的是另一个人的
-    assert [s["speaker"] for s in r["segments"]] == ["S1", "S3", "S2"]
-
-
-def test_walking_away_from_the_mic_is_not_a_new_person(service):
-    """上一版有字、知道是谁的，声音这次听着和谁都不像，也还是那几个人里的。"""
-    service((A, 12), (B, 9), (A, 4))
-    r = result(service((A, 2), (voice(5), 8), (A, 2), (B, 9), (A, 4)))
-    assert [s["speaker"] for s in r["segments"]] == ["S1", "S2", "S1"] and set(r["voiceprints"]) == {"S1", "S2"}
+def test_a_redo_adds_nobody(service):
+    """声音听着和谁都不像，也还是那几个人里的：上一版有字的照它，没字的给最像的。"""
+    service((A, 12), (B, 9), (None, 8), (A, 4))
+    r = result(service((A, 2), (voice(5), 8), (A, 2), (B, 9), (voice(6), 8), (A, 4)))  # 走远了说的八句；上一版漏了的八句
+    assert set(r["voiceprints"]) == {s["id"] for s in r["speakers"]} == {"S1", "S2"}
+    assert [s["speaker"] for s in r["segments"]][:2] == ["S1", "S2"] and r["segments"][1]["start"] == pytest.approx(28.8)
 
 
 def test_new_voiceprint_models_mean_starting_over(service, monkeypatch):
