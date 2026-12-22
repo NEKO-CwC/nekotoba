@@ -131,11 +131,12 @@ def _two_means(E, d):
     return lab, [l2((E[lab == k] * d[lab == k][:, None]).sum(0)) for k in (0, 1)]
 
 
-def _viterbi(us, E, C, beta, c_run, c_gap, dref=1.5):
+def _viterbi(us, E, C, beta, c_run, c_gap, dref=1.5, lean=0.0):
+    """lean：每小段偏向谁、偏多少，加在相似度上（重转用）。"""
     n, K = len(us), len(C)
     d = np.array([u["t1"] - u["t0"] for u in us])
     ok = np.linalg.norm(E, axis=1) > 0.5
-    em = beta * (E @ C.T) * np.minimum(1.0, d / dref)[:, None] * ok[:, None]
+    em = beta * ((E @ C.T) * ok[:, None] + lean) * np.minimum(1.0, d / dref)[:, None]
     sc = em[0].copy()
     bp = np.zeros((n, K), int)
     for t in range(1, n):
@@ -211,25 +212,42 @@ def fit(us: list[dict], E: np.ndarray, merge, split, split_min, min_spk, beta, c
     return _viterbi(us, E, C, beta, c_run, c_gap), C
 
 
-def refit(us: list[dict], E: np.ndarray, voices: dict[str, list[float]]):
-    """重转用的：人和声纹都沿用上一版（voices：号 → 平均声纹），只看每小段是他们中的谁。返回 每小段的人号、声纹、号。
+def _who_was(us: list[dict], words: list[list], ids: list[str]) -> np.ndarray:
+    """上一版在每小段的时间里写的是谁的话（ids 里的第几个）；多半时间没有字的给 -1。"""
+    cell = lambda t: int(t * 20)  # 0.05 秒一格  # noqa: E731
+    who = np.full(cell(max([us[-1]["t1"]] + [w[1] for w in words])) + 2, -1)
+    for a, b, _, s in words:
+        who[cell(a) : cell(b) + 1] = ids.index(s) if s in ids else -1
+    out = []
+    for u in us:
+        w = who[cell(u["t0"]) : cell(u["t1"]) + 1]
+        out.append(np.bincount(w[w >= 0]).argmax() if (w >= 0).mean() >= 0.5 else -1)
+    return np.array(out)
 
-    同一条录音里有几个人不会变，变的只是字。交给 fit 从头分，它每次都会重新判断"这个号里是不是有两个人"，
-    刚好卡在线上的就会翻（2026-12-22：36 分钟那条重转后，一个人被拆成了两个号，一分多钟的话没了名字）。
-    声纹原样留着，人表也就不会因为重转而变。
 
-    例外：上一版漏了话，漏的正好是另一个人的。和谁都不像（不到 0.42）、彼此像、又说够 12 秒的，另给一个新号。"""
+def refit(us: list[dict], E: np.ndarray, voices: dict[str, list[float]], words: list[list]):
+    """重转用的：人、声纹、谁说的，都照上一版（voices：号 → 平均声纹；words：[起, 止, 词, 号]）。返回 每小段的人号、声纹、号。
+
+    重转变的只是字。交给 fit 从头分，它每次都会重新判断"这个号里是不是有两个人"，刚好卡在线上的就会翻
+    （2026-12-22：36 分钟那条重转后，一个人被拆成了两个号，一分多钟的话没了名字）。声纹原样留着，人表也就不会因为重转而变。
+
+    谁说的也偏向上一版（相似度加 0.1），声音明显是另一个人的才改。不偏的话，5 条共 83 分钟里有 125 秒换了人，
+    声音支持的和反对的差不多一半一半；人走远了、声音小了，听着和谁都不像，更是随手判给别人。
+
+    例外：上一版漏了话，漏的正好是另一个人的。上一版那里没有字，和谁都不像（不到 0.42）、彼此像、又说够 12 秒的，另给一个新号。"""
     C, ids = l2(np.asarray(list(voices.values()), dtype=np.float64)), list(voices)
     if not us:
         return np.zeros(0, int), C, ids
+    was = _who_was(us, words, ids)
     d = np.array([u["t1"] - u["t0"] for u in us])
-    far = (np.linalg.norm(E, axis=1) > 0.5) & (d >= 0.8) & ((E @ C.T).max(1) < 0.42)
+    far = (was < 0) & (np.linalg.norm(E, axis=1) > 0.5) & (d >= 0.8) & ((E @ C.T).max(1) < 0.42)
     if d[far].sum() >= PARAMS["split_min"]:
         c = _trimmed(E[far], d[far])
         if np.average(E[far] @ c, weights=d[far]) >= 0.55:
             C = np.vstack([C, c])
             ids.append(f"S{1 + max(int(i[1:]) for i in ids)}")
-    return _viterbi(us, E, C, *(PARAMS[k] for k in ("beta", "c_run", "c_gap"))), C, ids
+    lean = 0.1 * (was[:, None] == np.arange(len(C)))
+    return _viterbi(us, E, C, *(PARAMS[k] for k in ("beta", "c_run", "c_gap")), lean=lean), C, ids
 
 
 def assemble(chunks, words, toks, text, starts, us, path, C, ids: list[str] | None = None) -> dict:

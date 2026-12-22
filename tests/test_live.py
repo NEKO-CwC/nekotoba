@@ -2,8 +2,10 @@
 
 import json
 import shutil
+import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -149,3 +151,32 @@ def test_meeting_pauses_alignment_in_place():
     assert seen == ["甲", "乙", "坏", "丁"]  # 空的跳过
     assert out[0]["words"] == [[0.5, 1.0, "甲"], [1.5, 2.0, "乙"], [4.5, 5.0, "丁"]]
     assert len(out[0]["bad"]) == 1 and "第 2 块" in out[0]["bad"][0]  # 一段对不上，别的照样有
+
+
+def test_writer_leaves_when_its_engine_dies(monkeypatch):
+    """算字的是 vLLM 自己再开的一个进程。它死了，写字进程要跟着退，主进程才会重开一个；别的错只报回去，接着干。"""
+    from nekotoba import writer
+
+    class EngineDeadError(Exception):
+        pass
+
+    trouble = iter([None, ValueError("这段算不出来"), None, EngineDeadError("EngineCore"), None])  # 第一个是开工前的热身
+
+    class Model:
+        LLM = classmethod(lambda cls, **kw: cls())
+
+        def transcribe(self, audio, language, context):
+            if e := next(trouble):
+                raise e
+            return [SimpleNamespace(text="好") for _ in audio]
+
+    class Conn:
+        said, recv = [], staticmethod(lambda: ([np.zeros(16000, np.float32)], ""))
+        send = said.append
+
+    monkeypatch.setitem(sys.modules, "qwen_asr", SimpleNamespace(Qwen3ASRModel=Model))
+    monkeypatch.setattr(writer, "Client", lambda *a, **k: Conn)
+    monkeypatch.setenv("NEKOTOBA_WRITER_SOCK", "x")
+    monkeypatch.setenv("NEKOTOBA_WRITER_KEY", "00")
+    assert writer.main() == 1
+    assert [next(iter(m)) for m in Conn.said] == ["ready", "error", "texts"]

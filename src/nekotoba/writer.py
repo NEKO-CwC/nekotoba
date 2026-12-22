@@ -54,6 +54,11 @@ def main() -> int:
         try:
             conn.send({"texts": write(clips, context)})
         except Exception as e:
+            if type(e).__name__ == "EngineDeadError":
+                # 算字的是 vLLM 自己再开的一个进程。它死了（2026-12-22：内存不够，被系统杀掉），这边还活着，之后每次都只会报这个错。
+                # 跟着退，主进程才知道要重开一个再试
+                print("vLLM 的引擎死了，写字进程退出，等主进程重开", flush=True)
+                return 1
             conn.send({"error": repr(e)[:600]})
 
 

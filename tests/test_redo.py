@@ -25,15 +25,16 @@ A, B = voice(1), voice(2)
 
 
 def talk(*turns, seed=0):
-    """turns: (声音, 几句)。每句 1.8 秒，隔 0.6 秒 → 字、词、按时间查声纹的函数。"""
+    """turns: (声音, 几句)。每句 1.8 秒，隔 0.6 秒；声音是 None 就是这几句没写出来。→ 字、词、按时间查声纹的函数。"""
     rng, words, who = np.random.default_rng(seed), [], []
     for v, n in turns:
         for _ in range(n):
-            words.append([round(len(words) * 2.4, 3), round(len(words) * 2.4 + 1.8, 3), "你好世界今天"])
+            if v is not None:
+                words.append([round(len(who) * 2.4, 3), round(len(who) * 2.4 + 1.8, 3), "你好世界今天"])
             who.append(v)
     text = "".join(w[2] + "。" for w in words)
     embed = lambda wav, ivs: D.l2(np.array([who[int((s + e) / 2 / 2.4)] + rng.normal(scale=0.02, size=384) for s, e in ivs]))  # noqa: E731
-    return [dict(index=0, start=0.0, end=len(words) * 2.4, text=text)], words, embed
+    return [dict(index=0, start=0.0, end=len(who) * 2.4, text=text)], words, embed
 
 
 def units(*turns):
@@ -47,10 +48,10 @@ def test_redo_does_not_count_people_again():
     b = 0.72 * A + (1 - 0.72**2) ** 0.5 * D.l2(B - (B @ A) * A)  # 和 A 的相似度 0.72
     us, E = units((A, 15), (b, 15), (A, 15), (b, 15))
     assert len(set(D.fit(us, E, **D.PARAMS)[0])) == 2
-    path, C, ids = D.refit(us, E, {"S1": D.l2(A + b)})
+    path, C, ids = D.refit(us, E, {"S1": D.l2(A + b)}, [])
     assert set(path) == {0} and ids == ["S1"] and np.allclose(C[0], D.l2(A + b))
-    assert list(D.refit(us, E, {"S1": A, "S2": b})[0][[0, 20, 40, 50]]) == [0, 1, 0, 1]
-    assert len(D.refit([], np.zeros((0, 384)), {"S1": A})[0]) == 0
+    assert list(D.refit(us, E, {"S1": A, "S2": b}, [])[0][[0, 20, 40, 50]]) == [0, 1, 0, 1]
+    assert len(D.refit([], np.zeros((0, 384)), {"S1": A}, [])[0]) == 0
 
 
 @pytest.fixture
@@ -106,11 +107,18 @@ def test_someone_left_out_keeps_the_number(service):
 
 
 def test_a_voice_the_last_version_missed_gets_its_own_number(service):
-    service((A, 12), (B, 9))
-    r = result(service((A, 12), (voice(3), 8), (B, 9)))  # 上一版漏了话，漏的是另一个人的
+    service((A, 12), (None, 11), (B, 9))
+    r = result(service((A, 12), (None, 8), (voice(4), 3), (B, 9)))  # 只有几句（5 秒）：不另立
+    assert {s["speaker"] for s in r["segments"]} == {"S1", "S2"}
+    r = result(service((A, 12), (voice(3), 8), (None, 3), (B, 9)))  # 上一版漏了话，漏的是另一个人的
     assert [s["speaker"] for s in r["segments"]] == ["S1", "S3", "S2"]
-    r = result(service((A, 12), (voice(4), 3), (B, 9)))  # 只有几句（5 秒）：不另立
-    assert {s["speaker"] for s in r["segments"]} <= {"S1", "S2", "S3"}
+
+
+def test_walking_away_from_the_mic_is_not_a_new_person(service):
+    """上一版有字、知道是谁的，声音这次听着和谁都不像，也还是那几个人里的。"""
+    service((A, 12), (B, 9), (A, 4))
+    r = result(service((A, 2), (voice(5), 8), (A, 2), (B, 9), (A, 4)))
+    assert [s["speaker"] for s in r["segments"]] == ["S1", "S2", "S1"] and set(r["voiceprints"]) == {"S1", "S2"}
 
 
 def test_new_voiceprint_models_mean_starting_over(service, monkeypatch):
