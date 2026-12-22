@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import time
+from collections import Counter
 
 import numpy as np
 
@@ -61,8 +62,8 @@ def _patch_sdpa() -> None:
         pass
 
 
-def transcribe(wav: np.ndarray, context: str, log=print) -> tuple[list[dict], list[list], dict]:
-    """转整条录音：写字（30 秒一块，一次送 8 块），再量每个词的时间。开会时停在原地等。"""
+def transcribe(wav: np.ndarray, context: str, log=print, spell=None) -> tuple[list[dict], list[list], dict]:
+    """转整条录音：写字（30 秒一块，一次送 8 块），照词表改（spell），再量每个词的时间。开会时停在原地等。"""
     from qwen_asr.inference.utils import split_audio_into_chunks
 
     from .gpu import GPU
@@ -78,6 +79,12 @@ def transcribe(wav: np.ndarray, context: str, log=print) -> tuple[list[dict], li
             chunks.append(dict(index=len(chunks), start=round(off, 3), end=round(off + len(w) / SR, 3), text=text))
         log(f"写字 {len(chunks)}/{len(parts)}")
     st["asr_s"] = round(time.time() - t0, 1)
+    if spell:
+        n: Counter = Counter()
+        for c in chunks:
+            c["text"], k = spell(c["text"])
+            n += k
+        st["respelled"] = dict(n)
 
     t0 = time.time()
     spans = [(int(round(off * SR)), int(round(off * SR)) + len(w)) for w, off in parts]

@@ -149,13 +149,13 @@ class Sender(threading.Thread):
                     time.sleep(1)
 
 
-def run(cfg: C.Config, title: str, people: list[str], mic: str | None = None, file: str | None = None) -> int:
+def run(cfg: C.Config, title: str, people: list[str], mic: str | None = None, file: str | None = None, count: int | None = None) -> int:
     if not file and not found_mics():
         raise UserError(NO_MIC)
     url, tok = send.server_url(cfg), send.token()
     post, watch = Client(url, tok), Client(url, tok)
     try:
-        s = post.call("POST", "/meetings", json=dict(title=title, people=people))
+        s = post.call("POST", "/meetings", json=dict(title=title, people=people, count=count))
     except requests.RequestException as e:
         raise UserError(f"连不上 nekotoba（{url}）：{e}") from e
     mid, started = s["id"], s["started"]

@@ -35,7 +35,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(M, "load_audio", lambda p: np.zeros(M.SR * 4, dtype=np.float32))
     chunks = [dict(index=0, start=0.0, end=4.0, text="你好。世界。")]
     words = [[0.0, 1.0, "你好"], [2.0, 3.0, "世界"]]
-    monkeypatch.setattr(M, "transcribe", lambda wav, ctx, log: (chunks, words, {}))
+    monkeypatch.setattr(M, "transcribe", lambda wav, ctx, log, spell: (chunks, words, {}))
     monkeypatch.setattr(M, "embed", lambda wav, ivs: np.tile(np.eye(1, 384), (len(ivs), 1)).astype(np.float32))
     monkeypatch.setattr(D, "fit", lambda us, E, **k: ([0] * len(us), np.eye(1, 384)))
     monkeypatch.setattr(D, "assemble", lambda *a: dict(segments=[]))

@@ -16,10 +16,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import people as P
+from . import roster as R
 from . import settings as S
 from . import store
 from .gpu import GPU
 from .meeting import SR, Meeting
+from .spelling import Speller
 
 IDLE_END = 20 * 60  # 这么久没有声音进来，就当散会了
 
@@ -36,31 +38,38 @@ class Live:
         self._lock = threading.RLock()  # 开始、结束
         self._walk = threading.Lock()  # 走一遍和收尾不能同时
 
-    def start(self, title: str, people: list[str] | None = None) -> dict:
-        """people：他提前告诉的参会人名字。不给就拿人表里所有有名字的人来比。"""
+    def start(self, title: str, people: list[str] | None = None, count: int | None = None) -> dict:
+        """people：他提前告诉的参会人名字，不给就拿人表里所有有名字的人来比；count：一共几个人，会后整场重算时照它排。
+        两样都给了，会上听到的生人也不会超过剩下的人数，再多的算其他声音。"""
+        told = R.given(people, count)
         with self._lock:
             if self.now and not self.now.ended:
                 raise ValueError(f"「{self.now.title}」还在开；先结束它")
             self.gpu.meeting.set()  # 先占住，写字模型要是不在卡上，现在就开始装
             try:
                 self.gpu.start_writer()
-                roster, names, absent = self._roster(people)
+                roster, names, absent = self._roster(told.get("people"))
+                strangers = told["count"] - len(roster) if len(told) == 2 else None
                 t = dt.datetime.now(ZoneInfo(S.TIMEZONE))
                 mid = f"{t:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
                 self.now = Meeting(mid, _root() / mid, title, roster, names, absent, self.gpu.speech, self.gpu.voiceprints,
-                                   lambda clips: self.gpu.write(clips, self._words()), t.isoformat(timespec="seconds"))
+                                   self._write, t.isoformat(timespec="seconds"), told=told, strangers=strangers)
             except BaseException:
                 self.gpu.meeting.clear()
                 raise
             self._context = None
+            self._spell = Speller([])
             self._last_audio = time.time()
             threading.Thread(target=self._run, args=(self.now,), name="nekotoba-live", daemon=True).start()
             return dict(self.now.snapshot(), ready=self.gpu.ready.is_set(), gpu=self.gpu.state)
 
-    def _words(self) -> str:
+    def _write(self, clips) -> list[str]:
+        """写字，再照词表改；词表只在这场的第一句时读一次。"""
         if self._context is None:
-            self._context = store.glossary_context(store.load_glossary()[0])[0]
-        return self._context
+            items = store.load_glossary()[0]
+            self._spell = Speller(items, self.now.told.get("people", []) if self.now else [])
+            self._context = store.glossary_context(items)[0]
+        return [self._spell(t)[0] for t in self.gpu.write(clips, self._context)]
 
     def _roster(self, people: list[str] | None):
         known: dict[str, list[dict]] = {}
@@ -122,11 +131,11 @@ class Live:
                     snap = m.snapshot()
                     (m.folder / "live.json").write_text(json.dumps(snap, ensure_ascii=False, indent=1), encoding="utf-8")
             self.gpu.meeting.clear()
-            job = self.to_job(m.folder, m.title, m.started)
+            job = self.to_job(m.folder, m.title, m.started, m.told)
             return dict(snap, job=job and job["id"], recording=job and job["name"])
 
     @staticmethod
-    def to_job(folder: Path, title: str, started: str) -> dict | None:
+    def to_job(folder: Path, title: str, started: str, told: dict | None = None) -> dict | None:
         """整场的声音压成 m4a，当成一条普通录音排队转。"""
         pcm = folder / "audio.pcm"
         if not pcm.exists() or pcm.stat().st_size < 2 * SR:  # 不到一秒
@@ -135,7 +144,7 @@ class Live:
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", str(pcm), "-c:a", "aac", "-b:a", "64k", str(out)], check=True)
         data = out.read_bytes()
         job = store.add_job(store.make_name(title, data, started), ".m4a", data,
-                            {"title": title, "recorded_at": started, "meeting": folder.name, "filename": out.name, "bytes": len(data)})
+                            {"title": title, "recorded_at": started, "meeting": folder.name, "filename": out.name, "bytes": len(data), **(told or {})})
         (folder / "job").write_text(job["id"])
         out.unlink()
         pcm.unlink()  # m4a 已经存进录音里了
@@ -149,7 +158,7 @@ class Live:
                 continue
             try:
                 first = json.loads((d / "events.jsonl").read_text(encoding="utf-8").splitlines()[0])
-                if self.to_job(d, first["title"], first["started"]):
+                if self.to_job(d, first["title"], first["started"], first.get("told")):
                     out.append(d.name)
             except Exception as e:
                 print(f"没开完的会 {d.name} 没救回来，声音还在 {d / 'audio.pcm'}：{e}", flush=True)

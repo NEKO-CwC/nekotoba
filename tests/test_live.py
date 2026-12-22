@@ -203,3 +203,23 @@ def test_a_dead_engine_brings_a_new_writer(tmp_path, monkeypatch):
     finally:
         g.ready.clear()  # 不然它又会重开
         g._kill(g._proc)
+
+
+@needs_ffmpeg
+def test_who_was_there_survives_a_crash(live):
+    mid = live.start("周会", ["张三"], 4)["id"]
+    live.push(mid, talk([(1, 7)]).tobytes(), 0)
+    live.now.ended = True
+    assert L.Live(FakeGpu()).recover() == [mid]
+    meta = store.list_jobs()[0]["meta"]
+    assert (meta["people"], meta["count"]) == (["张三"], 4)
+
+
+def test_live_words_follow_the_word_list(live):
+    pytest.importorskip("pypinyin")
+    store.save_glossary([dict(term="李治聪")])
+    live.gpu.write = lambda clips, context="": [f"李志聪在，{context}" for _ in clips]
+    live.start("周会", ["王小茗"])
+    assert live._write([0]) == ["李治聪在，李治聪"]
+    live.gpu.write = lambda clips, context="": ["王晓明说" for _ in clips]
+    assert live._write([0]) == ["王小茗说"]  # 这场参会的人，名字也照着写

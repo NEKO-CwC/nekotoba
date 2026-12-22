@@ -1,0 +1,182 @@
+"""这场有谁、几个人：用户说了算。声音都是编的，名字也是。"""
+
+import json
+import re
+
+import numpy as np
+import pytest
+
+pytest.importorskip("scipy")
+pytest.importorskip("sklearn")
+
+from nekotoba import diarize as D  # noqa: E402
+from nekotoba import models as M  # noqa: E402
+from nekotoba import people as P  # noqa: E402
+from nekotoba import roster as R  # noqa: E402
+from nekotoba import store  # noqa: E402
+from nekotoba import worker as W  # noqa: E402
+from test_redo import A, B, talk, voice  # noqa: E402
+
+NAV = voice(9)  # 车里的导航
+
+
+def like(v, sim, seed):
+    """和 v 的相似度正好是 sim 的另一个声音。"""
+    o = voice(seed)
+    return sim * v + (1 - sim**2) ** 0.5 * D.l2(o - (o @ v) * v)
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch):
+    for k, v in dict(DATA=tmp_path, AUDIO=tmp_path / "audio", RESULTS=tmp_path / "results", GLOSSARY_LOCAL=tmp_path / "g.yaml").items():
+        monkeypatch.setattr(store, k, v)
+    monkeypatch.setattr(P, "LOCAL", tmp_path / "people.json")
+    monkeypatch.setattr(store, "dav", lambda: None)
+    monkeypatch.setattr(M, "load_audio", lambda p: np.zeros(M.SR * 4, dtype=np.float32))
+    monkeypatch.setattr(W.GPU, "peak_mb", lambda: 0)
+
+    def run(name, *turns, **meta):
+        """转一条录音，里面依次是这些人在说话；meta 是用户说的参会人。"""
+        chunks, words, embed = talk(*turns)
+        seen = []
+        monkeypatch.setattr(M, "transcribe", lambda wav, ctx, log, spell: (seen.append(ctx), chunks, words, {})[1:])
+        monkeypatch.setattr(M, "embed", embed)
+        store.add_job(name, ".m4a", b"x", meta)
+        job = store.claim_next()
+        W.run_one(job)
+        W.know_people(store.get_job(job["id"]))
+        run.context = seen[0]
+        return store.load_result(store.get_job(job["id"]))
+
+    run("以前的", (A, 12))
+    P.set_name("P1", "甲")
+    return run
+
+
+def test_how_the_list_may_be_written():
+    assert R.given("甲、乙, 丙") == {"people": ["甲", "乙", "丙"]} == R.given("甲 乙  丙 甲")
+    assert R.given(["甲"], "3") == {"people": ["甲"], "count": 3}
+    assert R.given(None, None) == R.given("", "") == {}
+    with pytest.raises(ValueError, match="说了有 1 个人，名单里却有 2 个"):
+        R.given("甲 乙", 1)
+
+
+def test_sounds_beyond_the_count_are_not_people(service):
+    r = service("会", (A, 12), (B, 10), (NAV, 3), (A, 6), (NAV, 3), people=["甲", "乙"], count=2)
+    assert service.context == "甲、乙"  # 参会人的名字，这一条里也当词表用
+    assert [s["speaker"] for s in r["segments"]] == ["S1", "S2", "S0", "S1", "S0"] and set(r["voiceprints"]) == {"S1", "S2"} == {s["id"] for s in r["speakers"]}
+    assert "".join(s["text"] for s in r["segments"]) == r["chunks"][0]["text"]  # 字一个不少
+    x = R.roll(r)
+    assert x["heard"] == {"S1": "甲"} and x["not_heard"] == ["乙"] and (x["count"], x["voices"]) == (2, 2)
+    assert [(q["speaker"], q["person"], q["maybe"], q["at"]) for q in x["ask"]] == [("S2", "P2", "乙", 28.8)]  # 就剩一个声音、一个名字
+    assert [round(q["seconds"]) for q in x["others"]] == [11] and x["others"][0]["at"] == pytest.approx(52.8) and x["others"][0]["text"].startswith("你好世界今天")
+    said = R.tell(x, lambda t: f"{t:.0f}秒")
+    assert re.search(r"他说有 2 个人（甲、乙），听出 2 个人的声音\n认出：S1=甲\n要问：S2（P2）说了 18秒，29秒“你好世界今天.*”，像是乙，要他点头\n没对上声音的名字：乙\n没算人的声音：11 秒，53秒“", said)
+
+
+def test_the_count_can_come_later_and_be_corrected(service):
+    r = service("会", (A, 12), (B, 10), (NAV, 3), (A, 6), (NAV, 3))
+    job, whole = store.get_job("会"), json.loads(json.dumps(r))
+    assert len(r["speakers"]) == 3 and [p["id"] for p in P._load()] == ["P1", "P2", "P3"]
+    W.attend(job, {"count": 2})
+    r = store.load_result(job)
+    assert {w[3] for w in r["words"]} == {"S1", "S2", "S0"} and r["other_seconds"] == pytest.approx(10.8)
+    assert [p["id"] for p in P._load()] == ["P1", "P2"]  # 不算人的，人表里也去掉
+    assert store.get_job(job["id"])["meta"]["count"] == 2  # 以后重转还照这个
+    W.attend(job, {"count": 3})  # 说错了，其实是三个
+    r = store.load_result(job)
+    assert {k: r[k] for k in ("words", "segments", "speakers", "voiceprints")} == {k: whole[k] for k in ("words", "segments", "speakers", "voiceprints")}
+    assert "aside" not in r and "other_seconds" not in r
+    with pytest.raises(ValueError):
+        W.attend(job, {"people": ["甲", "乙", "丙", "丁"]})
+
+
+def test_undo_is_exact_even_when_words_overlap_or_get_merged(service):
+    pytest.importorskip("pypinyin")
+    from nekotoba.spelling import Speller, respell
+
+    ids = ["S1", "S1", "S3", "S3", "S3", "S1", "S2", "S3"]
+    words = [[0.0, 1.0, "甲", "S1"], [1.0, 3.0, "说", "S1"], [2.0, 2.0, "八", "S3"], [1.5, 2.5, "O", "S3"], [2.5, 2.6, "S", "S3"], [2.0, 9.0, "好", "S1"], [3.0, 8.0, "乙", "S2"], [4.0, 4.0, "嗯", "S3"]]
+    r = dict(name="x", chunks=[dict(index=0, start=0, end=9, text="甲说八 O S好，乙嗯。")], words=words, voiceprints=dict(S1=list(A), S2=list(B), S3=list(NAV)))
+    R._rebuild(r)
+    R.seat(r, 2)
+    assert [w[3] for w in r["words"]] == [{"S3": "S0"}.get(s, s) for s in ids]
+    respell(r, Speller([dict(term="BobOS", heard=["八OS"])]))
+    assert [w[2] for w in r["words"]] == ["甲", "说", "BobOS", "好", "乙", "嗯"]
+    R.seat(r, None)
+    assert [w[3] for w in r["words"]] == ["S1", "S1", "S3", "S1", "S2", "S3"] and set(r["voiceprints"]) == {"S1", "S2", "S3"}
+
+
+def test_one_person_split_in_two_is_put_together(service):
+    r = service("会", (A, 12), (B, 10), (like(A, 0.7, 4), 8), (B, 1), count=2)
+    assert [s["speaker"] for s in r["segments"]] == ["S1", "S2", "S1", "S2"] and r["aside"][0]["into"] == "S1"
+    assert R.roll(r)["others"] == []
+
+
+def test_someone_known_is_kept_before_a_louder_stranger(service):
+    r = service("会", (B, 14), (A, 3), (NAV, 9), count=2)
+    assert R.roll(r)["heard"] == {"S3": "甲"} and [s["speaker"] for s in r["segments"]] == ["S1", "S3", "S0"]
+    P.rebuild()
+    assert P.labels_for("会") == {"S1": "P2", "S3": "甲"}  # 只说了 5 秒，重聚一遍也还认得
+
+
+def test_everyone_counted_can_be_named(service):
+    few = service("会", (A, 12), (B, 4))  # 说了 7 秒，没说几个人：不记
+    assert P.labels_for("会") == {"S1": "甲"} and R.roll(few)["ask"] == []
+    x = W.attend(store.get_job("会"), {"count": 2})
+    assert [(q["speaker"], q["person"]) for q in x["ask"]] == [("S2", "P2")]
+
+
+def test_a_redo_keeps_sounds_apart(service):
+    service("会", (A, 12), (B, 10), (NAV, 5), (A, 6), count=2)
+    r = service("会", (A, 10), (B, 12), (NAV, 5), (A, 6), **store.get_job("会")["meta"])
+    assert [s["speaker"] for s in r["segments"]] == ["S1", "S2", "S0", "S1"] and len(r["aside"]) == 1
+
+
+def test_new_recordings_find_the_people_by_themselves(service):
+    service("二", (B, 12), (A, 8))
+    service("三", (A, 9), (B, 9), (NAV, 9))
+    by = {(m["recording"], p["id"]) for p in P._load() for m in p["members"]}
+    assert by == {("以前的", "P1"), ("二", "P1"), ("二", "P2"), ("三", "P1"), ("三", "P2"), ("三", "P3")}
+    assert not P.place(store.load_result(store.get_job("三")))  # 再来一遍，没有变
+    assert P.labels_for("二") == {"S1": "P2", "S2": "甲"}
+
+
+def test_a_name_told_makes_a_weaker_likeness_worth_asking(service):
+    far = like(A, 0.7, 5)  # 换了地方，声音偏了：平常不敢认
+    r = service("远", (far, 12), (B, 8), people=["甲", "乙", "丙"], count=3)
+    x = R.roll(r)
+    assert x["heard"] == {} and [q.get("maybe") for q in x["ask"]] == ["甲", None] and x["not_heard"] == ["甲", "乙", "丙"]
+    assert P.labels_for("远")["S1"] == "P2"  # 他没点头之前，人表里不写
+    assert R.roll(service("远二", (far, 12), (B, 8)))["ask"][0].get("maybe") is None  # 没说在场，不提
+
+
+def test_people_table_trouble_does_not_stop_the_transcript(service, monkeypatch):
+    monkeypatch.setattr(P, "voices", lambda: 1 / 0)
+    r = service("会", (A, 12), (B, 10), (NAV, 3), count=2)
+    assert [s["speaker"] for s in r["segments"]] == ["S1", "S2", "S0"]
+
+
+def test_old_transcripts_follow_the_word_list(service):
+    pytest.importorskip("pypinyin")
+    service("会", (A, 12))
+    j = store.get_job("会")
+    r = store.load_result(j)
+    r["chunks"][0]["text"] = r["chunks"][0]["text"].replace("你好世界", "李志聪好", 2)
+    for w in r["words"][:2]:
+        w[2] = "李志聪好今天"
+    r["segments"][0]["text"] = r["chunks"][0]["text"]
+    store.save_result(j["id"], r)
+    items = [{"term": "别的"}]
+    store.glossary_add(items, "李治聪", heard=["李字充"])
+    store.glossary_add(items, "李治聪", note="同事", keep=["李智匆", "李字充"])
+    assert items[1] == {"term": "李治聪", "heard": [], "note": "同事", "keep": ["李智匆", "李字充"]} or items[1] == {"term": "李治聪", "note": "同事", "keep": ["李智匆", "李字充"]}
+    store.save_glossary(items)
+    assert store.load_glossary()[0][1]["keep"] == ["李智匆", "李字充"]
+    look = W.respell_all(preview=True)
+    assert (look["recordings"], look["changes"], look["done"]) == (1, {"李志聪→李治聪": 2}, False) and "李志聪" in store.load_result(j)["chunks"][0]["text"]
+    W.respell_all()
+    r = store.load_result(j)
+    assert all("李志聪" not in json.dumps(r[k], ensure_ascii=False) for k in ("chunks", "words", "segments")) and r["words"][0][2] == "李治聪好今天"
+    assert "李志聪" in (store.RESULTS / f"{j['id']}.before.json").read_text() and store.get_job("会")["meta"]["dav_pending"]
+    assert W.respell_all()["recordings"] == 0

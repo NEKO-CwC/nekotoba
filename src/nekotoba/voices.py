@@ -40,7 +40,10 @@ def viterbi(S: np.ndarray, beta: float) -> np.ndarray:
 
 
 class Voices:
-    def __init__(self, roster: dict[str, np.ndarray], beta: float = BETA, new_below: float = NEW_BELOW, new_alike: float = NEW_ALIKE, same_as: float = SAME_AS):
+    def __init__(self, roster: dict[str, np.ndarray], beta: float = BETA, new_below: float = NEW_BELOW, new_alike: float = NEW_ALIKE, same_as: float = SAME_AS,
+                 strangers: int | None = None):
+        """strangers：名单之外最多还有几个人；再多的声音记成 X1、X2……（其他声音，不算人），免得混进谁的话里。"""
+        self.strangers = strangers
         self.keys = list(roster)
         self.known = len(self.keys)
         self.C = unit(np.stack([np.asarray(roster[k], dtype=np.float32) for k in self.keys])) if roster else np.zeros((0, 384), np.float32)
@@ -103,7 +106,9 @@ class Voices:
         if len(self.C) and float((self.C @ c).max()) >= self.same_as:
             return False  # 其实是认识的人，只是这几秒不像
         self.C = np.vstack([self.C, c[None]])
-        self.keys.append(f"N{len(self.keys) - self.known + 1}")
+        people = sum(k.startswith("N") for k in self.keys[self.known:])
+        extra = self.strangers is not None and people >= self.strangers
+        self.keys.append(f"X{len(self.keys) - self.known - people + 1}" if extra else f"N{people + 1}")
         return True
 
     def refine(self) -> None:

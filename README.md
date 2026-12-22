@@ -12,7 +12,7 @@
 | 对时间 | 每个词在录音里的起止时间 | Qwen3-ForcedAligner-0.6B |
 | 分人 | 按声纹把字分给说话人，参数锁死 | CAM++ + ERes2NetV2 两个声纹模型合用 |
 | 认人 | 每条录音每个人一个平均声纹，跨录音相似度 ≥ 0.76 的归成同一个人，名字由人来填 | 同上的声纹 + 人表 |
-| 词表 | 人名、单位名、产品名、圈内叫法，转写时作为 context 喂给 Qwen | WebDAV 里的 `glossary.yaml`，agent 改 |
+| 词表 | 人名、单位名、产品名、圈内叫法。写之前当 context 喂给 Qwen，写完再按读音对一遍 | WebDAV 里的 `glossary.yaml`，agent 改 |
 
 和通义听悟对比的实验（六条多人现场录音，约 231 分钟）：两家写得不一样的地方盲评本地 46 处对、听悟 20 处对；听悟把一句话劈给两个人的 84 处，本地接回 74 处；两小时的录音约 25 分钟跑完。不到一秒的插话（"对对对"）拆不出来，会并给前后的人——这是已知的、接受的毛病。
 
@@ -72,7 +72,7 @@ Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）    
 - **一轮**（`meeting.py`）：找停顿 → 算声纹和名单比 → 在停顿和换人处切开 → 写字。声音收齐到出字，中位 1.1 秒，最慢 1.3 秒（2026-12-22，A2000，写字模型在卡上时）。写字模型不在卡上就开会，要先等它装好，约一分钟，期间的声音照收，装好后一次补上。
 - **定稿和草稿**：最近 10 秒是草稿，每轮连着新声音整体重写；更早的定稿，字不再变。死切 5 秒，66 处考题只写对 19 处；这样做写对 38 处，和整段转写（37 处）一样。
 - **停顿只决定在哪切**，不拿来丢声音；丢了会少一成的字。
-- **名单**：`--with` 给名字，声纹从人表里取。人表里没有的，开口后先叫"新人1"，告诉它是谁以后，前面的话一起改过来。多报几个没来的人不影响。
+- **名单**：`--with` 给名字、`--count` 给人数，声纹从人表里取；两样都给了，再多出来的声音记成"其他声音"，不算人。人表里没有的，开口后先叫"新人1"，告诉它是谁以后，前面的话一起改过来。多报几个没来的人不影响。
 - **认人的准头**：和整场转写比，名单齐全时一致 90%；不到一秒的插话认不准，会并给旁边的人。会后以整场重算的为准。
 - **散会后**整场当成一条普通录音重算，开会时说过的名字记进人表（已经有名字的不改）。
 - **不丢声音**：Mac 本机存一份，网断了从断的地方补送；服务中途重启，没开完的那场会当成录音转掉。
@@ -107,16 +107,28 @@ nekotoba/
 ```
 
 - agent 整理笔记时发现文字稿写错的专有名词，用 MCP 的 `glossary` 加进来；之后可以用 `retranscribe` 挑录音重转。
-- 每条文字稿记下词表的版本（哈希），方便对比加词前后。
+- 每条文字稿记下词表的版本（哈希），方便对比加词前后；改了哪些字记在 `respelled` 里。
+- **写完按读音再对一遍**（`spelling.py`）。词表喂给模型只是提示：读音一模一样的名字，声音帮不上忙，它还是会写成常见的那种（一个名字在词表里一直是对的，58 条里写对 18 次、写错 20 次）。所以写完以后，三个字以上、和词表里的词读音一样的，一律改成词表的写法；带字母的，空格和大小写不同也改。两个字的不这么改，撞音太多。
+- 读音不一样、但总被听成那样的，写进词条的 `heard`；读音一样、但不许动的（另有其人），写进 `keep`，或者把那个人也加进词表：
+
+  ```yaml
+  - term: 示例系统
+    heard: [事例戏桶]
+  - term: 张小明
+    keep: [张晓铭]
+  ```
+- 词表改了，旧稿跟着改一遍就行（MCP 的 `glossary`，action=apply，可以先 preview），不用重转；头一次改之前的原样，服务上留一份 `<任务号>.before.json`。
 - 带着词表写，模型偶尔会不写听到的，把词表念一遍；声音太糊的地方，还会写到一半就停。服务发现了会把那一段不带词表重写（停在半路的先切成两半），所以那一段里的名字可能没改对。
-- 词表只能让模型往这边偏：读音一样的名字还是可能写成常见的那种写法；没在词表里的名字，偶尔会被写成词表里的人，读音不一定像。所以文字稿里的一处人名不能单独当证据，要看是谁在说、前后说的什么。
+- 没在词表里的名字，偶尔会被写成词表里的人，读音不一定像。所以文字稿里的一处人名不能单独当证据，要看是谁在说、前后说的什么。
 
 ## 认人
 
-- 每条录音转完，每个说话超过 8 秒的人有一个平均声纹，存在文字稿的 JSON 里。
+- **有谁、几个人，用户说了算**（`roster.py`）。送录音时带上名单和人数（`voicememo send --id … --with 张三 李四 --count 3`，人数连自己），或者转完再补（MCP 的 `attendees`，不用重转）。机器只把每句话对到人：先留认识的，再留说得多的；多出来的声音和谁很像就并给他，不然标成 `S0`（其他声音），字都留着。
+- 读文字稿时，开头几行就是点名：认出了谁、要问谁（附时间和一句原话）、哪些声音没算人。他说了在场的人，像到 0.65 就提一句"像是谁"，他点头才算。
+- 每条录音转完自动和人表对一遍，每个人有一个平均声纹，存在文字稿的 JSON 里。
 - 跨录音相似度 ≥ 0.76、又不在同一条录音里的，归成同一个人（`P1`、`P2`…）。
 - 人表里的名字只由人来填（MCP 的 `people`，action=name）；没填名字的人在文字稿里显示成 `P3（未命名）`。
-- 话少的人（几句插话）声纹不够，不参与认人。
+- 说不够 8 秒、又对不上认识的人的，不进人表；用户说了人数的那条除外。
 
 ## 接口
 
@@ -124,12 +136,12 @@ HTTP（除 `/health` 外都要 `Authorization: Bearer <令牌>`）：
 
 ```
 GET  /health                     显卡、队列、WebDAV
-POST /recordings                 multipart：file，可选 name / title / recorded_at / source_id / force=1
+POST /recordings                 multipart：file，可选 name / title / recorded_at / source_id / force=1；people（名字用顿号隔开）、count（这场几个人）可选
 GET  /jobs                       最近的任务
 GET  /jobs/{id}                  一个任务（id 也可以是录音名）
 GET  /jobs/{id}/transcript       文字稿 JSON
 
-POST /meetings                   {title, people:[名字…]} 开始一场会（一次一场），回 id
+POST /meetings                   {title, people:[名字…], count} 开始一场会（一次一场），回 id
 POST /meetings/{id}/audio?at=N   16 kHz 单声道 16 位的原始声音；at 是从第几个采样点开始，重发不会重复
 GET  /meetings/{id}?last=60      现在的样子：定稿、草稿、有谁、延迟；id 写 now 就是正在开的
 GET  /meetings/{id}/events?after=N&wait=20   第 N 条之后的记录，没有就等着
@@ -142,7 +154,7 @@ curl -H "Authorization: Bearer $NEKOTOBA_TOKEN" -F file=@会议.m4a -F title=周
      -F recorded_at=2026-12-21T14:33:00+08:00 http://<服务地址>:8765/recordings
 ```
 
-MCP（`http://<服务地址>:8765/mcp`，streamable HTTP，同样带令牌；回普通 JSON、不保持会话）：`status`、`transcripts`、`fetch`、`search`、`glossary`、`retranscribe`、`people`、`meeting`。
+MCP（`http://<服务地址>:8765/mcp`，streamable HTTP，同样带令牌；回普通 JSON、不保持会话）：`status`、`transcripts`、`fetch`、`search`、`glossary`、`retranscribe`、`attendees`、`people`、`meeting`。
 
 Mac 上给 Claude Code、Codex 登记的是本机桥接 `voicememo nekotoba-mcp`（stdio），不是这个地址：它把请求原样转给 `/mcp`，令牌每次从钥匙串取，不写进任何 MCP 配置（harness-sync 会把 MCP 配置明文同步到各台电脑）。直接登记 HTTP 地址在开着 Clash TUN 的 Mac 上连不上：走代理时 Clash 的直连绑在物理网卡上，到不了 Tailscale；不走代理时 Claude Code 自带的网络层报 EBADF（2026-12-21）。
 
@@ -177,7 +189,7 @@ docker compose logs -f
 ## 开发
 
 ```bash
-uv run --python 3.12 --with pytest --with pyyaml --with numpy --with scipy --with scikit-learn pytest -q
+uv run --python 3.12 --with pytest --with pyyaml --with numpy --with scipy --with scikit-learn --with starlette --with pypinyin pytest -q
 ```
 
 ## 还没做的

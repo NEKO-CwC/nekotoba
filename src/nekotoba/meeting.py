@@ -36,11 +36,13 @@ QUIET = 0.2  # 离人声多远还算在说话
 
 class Meeting:
     def __init__(self, mid: str, folder: Path, title: str, roster: dict[str, np.ndarray], names: dict[str, str],
-                 absent_voice: list[str], vad, embed, transcribe, started: str, tick: float = TICK):
-        """roster：人表 id → 声纹；names：id → 名字；absent_voice：名单里有、但还没有声纹的人。"""
+                 absent_voice: list[str], vad, embed, transcribe, started: str, tick: float = TICK, told: dict | None = None,
+                 strangers: int | None = None):
+        """roster：人表 id → 声纹；names：id → 名字；absent_voice：名单里有、但还没有声纹的人；
+        told：他说的名单和人数，会后整场重算时用；strangers：最多还有几个生人，None 就是没说。"""
         self.id, self.folder, self.title, self.started = mid, Path(folder), title, started
         self.vad, self.embed, self.transcribe, self.tick = vad, embed, transcribe, tick
-        self.voices = Voices(roster)
+        self.voices, self.told = Voices(roster, strangers=strangers), dict(told or {})
         self.names = dict(names)
         self.absent_voice = list(absent_voice)
         self.lines: list[dict] = []  # 定稿
@@ -61,7 +63,7 @@ class Meeting:
         self._events: list[dict] = []
         self._heard = len(self.voices.keys)  # 已经报过几个人（名单里的 + 新人）
         self._log = open(self.folder / "events.jsonl", "a", encoding="utf-8")
-        self._emit("start", title=title, started=started, people=[self.names[k] for k in roster], no_voice_yet=self.absent_voice)
+        self._emit("start", title=title, started=started, people=[self.names[k] for k in roster], no_voice_yet=self.absent_voice, told=self.told)
 
     # ---- 收声音
 
@@ -131,7 +133,9 @@ class Meeting:
                 self.lines.append(x)
                 self._emit("line", **self._view(x))
             if len(self.voices.keys) > self._heard:
-                self._emit("newcomer", people=[self.name(k) for k in self.voices.keys[self._heard:]])
+                new = [self.name(k) for k in self.voices.keys[self._heard:] if not k.startswith("X")]
+                if new:
+                    self._emit("newcomer", people=new)
                 self._heard = len(self.voices.keys)
                 self._respeak()
             self.commit, self.done = self._next_commit, T
@@ -202,7 +206,7 @@ class Meeting:
     def name(self, key: str | None) -> str:
         if key is None:
             return "？"
-        return self.names.get(key) or (f"新人{key[1:]}" if key.startswith("N") else key)
+        return self.names.get(key) or (f"新人{key[1:]}" if key.startswith("N") else "其他声音" if key.startswith("X") else key)
 
     def rename(self, who: str, name: str) -> dict:
         """他说"新人1 是张三"：整场里这个声音的名字都改过来。who 可以是编号、现在显示的名字。"""
@@ -243,7 +247,7 @@ class Meeting:
             lag = np.array(self.lag or [0.0])
             return dict(
                 id=self.id, title=self.title, started=self.started, ended=self.ended, seconds=round(self.seconds, 1), seq=self.seq,
-                people=[dict(speaker=k, name=self.name(k), named=k in self.names) for k in self.voices.keys],
+                people=[dict(speaker=k, name=self.name(k), named=k in self.names) for k in self.voices.keys if k in self.names or not k.startswith("X")],
                 no_voice_yet=self.absent_voice,
                 lines=[self._view(x) for x in self.lines if x["end"] >= since],
                 drafts=[self._view(x) for x in self.drafts],

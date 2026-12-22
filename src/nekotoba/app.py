@@ -2,12 +2,12 @@
 
 HTTP（给 Mac 上的 voicememo 和以后的跟会采集端）：
   GET  /health
-  POST /recordings          multipart：file，可选 name / title / recorded_at / source_id
+  POST /recordings          multipart：file，可选 name / title / recorded_at / source_id，以及这场有谁：people（名字用顿号隔开）、count（几个人）
   GET  /jobs                最近的任务
   GET  /jobs/{id}           一个任务（id 也可以是名字）
   GET  /jobs/{id}/transcript
 开会（一次一场）：
-  POST /meetings                 {title, people:[名字…]}，回 id；写字模型不在卡上时 ready=false，约一分钟后好，声音可以先送
+  POST /meetings                 {title, people:[名字…], count}，回 id；写字模型不在卡上时 ready=false，约一分钟后好，声音可以先送
   POST /meetings/{id}/audio?at=N  16 kHz 单声道 16 位的原始声音；at 是从第几个采样点开始，断了重发不会重复
   GET  /meetings/{id}?last=60    现在的样子：定稿、草稿、有谁、延迟（id 写 now 就是正在开的）
   GET  /meetings/{id}/events?after=N&wait=20  第 N 条之后的记录，没有就等；以后的功能接着这个读
@@ -34,6 +34,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
 from . import people as P
+from . import roster as R
 from . import settings as S
 from . import store, worker
 from .gpu import GPU
@@ -80,14 +81,16 @@ async def upload(request: Request):
     title = str(form.get("title") or Path(f.filename or "录音").stem)
     try:
         name = store.safe_name(str(form["name"])) if form.get("name") else store.make_name(title, data, form.get("recorded_at"))
+        told = R.given(form.get("people"), form.get("count"))
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     meta = {k: str(form[k]) for k in ("title", "recorded_at", "source_id") if form.get(k)}
     meta["filename"] = f.filename
     meta["bytes"] = len(data)
+    meta.update(told)
     old = store.get_job(name)
     if old and old["status"] in ("queued", "running", "done") and form.get("force") != "1":
-        return JSONResponse({"job": _job_view(old), "note": "同名任务已经有了；要重转加 force=1"})
+        return JSONResponse({"job": _job_view(old), "note": "同名任务已经有了；要重转加 force=1" + ("，只补参会人用 attendees" if told else "")})
     return JSONResponse({"job": _job_view(store.add_job(name, ext, data, meta))})
 
 
@@ -128,7 +131,7 @@ def _meeting_route(path: str, method: str):
 @_meeting_route("/meetings", "POST")
 async def meeting_start(request: Request):
     b = await request.json()
-    return await run_in_threadpool(LIVE.start, str(b.get("title") or "会议"), b.get("people"))
+    return await run_in_threadpool(LIVE.start, str(b.get("title") or "会议"), b.get("people"), b.get("count"))
 
 
 @_meeting_route("/meetings/{mid}/audio", "POST")
@@ -174,8 +177,8 @@ def _fmt(t: float) -> str:
 
 
 def _names(result: dict) -> dict[str, str]:
-    """S1 → 人表里的名字（确认过的）或"可能是 某某"（没确认的）。"""
-    return P.labels_for(result.get("name", ""))
+    """S1 → 人表里的名字，没填过的写 P 号；S0 是没算人的声音。"""
+    return {**P.labels_for(result.get("name", "")), R.OTHER: R.OTHER_NAME}
 
 
 @server.tool(annotations=RO)
@@ -205,7 +208,8 @@ def fetch(
     speaker: Annotated[str | None, Field(description="only this speaker, e.g. S2")] = None,
     max_chars: Annotated[int, Field(ge=500, le=60000)] = 20000,
 ) -> str:
-    """Read a transcript as numbered lines: [#i mm:ss–mm:ss] S1(name): text."""
+    """Read a transcript as numbered lines: [#i mm:ss–mm:ss] S1(name): text. The first lines say who was recognised,
+    whom to ask the user about (with a time and a quote), and which sounds were not counted as people (S0)."""
     j = store.get_job(name)
     r = store.load_result(j)
     if not r:
@@ -223,7 +227,7 @@ def fetch(
             break
         lines.append(line)
     head = f"{r['name']} · {_fmt(r['duration_s'])} · 说话人 " + "、".join(f"{x['id']} {x['seconds']:.0f}s" for x in r["speakers"]) + f" · 词表 {r['glossary']['terms']} 条（{r['glossary']['sha']}）"
-    return head + "\n" + "\n".join(lines)
+    return "\n".join([head, R.tell(R.roll(r), _fmt), "", *lines])
 
 
 @server.tool(annotations=RO)
@@ -246,23 +250,52 @@ def search(query: str, limit: Annotated[int, Field(ge=1, le=200)] = 30) -> list[
 
 
 @server.tool()
-def glossary(
-    action: Literal["list", "add", "remove"] = "list",
+async def glossary(
+    action: Annotated[Literal["list", "add", "remove", "apply"], Field(description="apply: correct the transcripts already made")] = "list",
     term: str | None = None,
     note: str | None = None,
+    heard: Annotated[list[str] | None, Field(description="with add: wrong spellings this term keeps being written as, when they do NOT sound the same (same sound is handled already)")] = None,
+    keep: Annotated[list[str] | None, Field(description="with add: same-sounding spellings to leave alone, e.g. another person's name")] = None,
+    preview: Annotated[bool, Field(description="with apply: only report what would change")] = False,
 ) -> dict:
-    """The glossary fed to the ASR (names, organisations, products, jargon). Stored in WebDAV nekotoba/glossary.yaml.
-    New terms apply to the next transcription; use retranscribe to redo old recordings."""
+    """The glossary (names, organisations, products, jargon), in WebDAV nekotoba/glossary.yaml. It is a hint while writing, and a rule
+    afterwards: anything of 3+ characters that sounds the same is changed to the glossary's spelling, and so is anything in `heard`.
+    Add merges into an existing term. New recordings follow it by themselves; for old ones run apply (no re-transcription)."""
+    return await run_in_threadpool(_glossary, action, term, note, heard, keep, preview)
+
+
+def _glossary(action, term, note, heard, keep, preview) -> dict:
+    if action == "apply":
+        return worker.respell_all(preview)
     items, src = store.load_glossary()
     if action == "list":
         return dict(source=src, terms=items)
     if not term or not term.strip():
         return dict(error="要给 term")
     term = term.strip()
-    items = [x for x in items if x["term"] != term]
     if action == "add":
-        items.append({"term": term, **({"note": note} if note else {})})
-    return dict(saved=store.save_glossary(items), count=len(items))
+        store.glossary_add(items, term, note, heard, keep)
+    else:
+        items = [x for x in items if x["term"] != term]
+    return dict(saved=store.save_glossary(items), count=len(items), entry=next((x for x in items if x["term"] == term), None))
+
+
+@server.tool()
+async def attendees(
+    name: Annotated[str, Field(description="recording name or job id")],
+    people: Annotated[list[str] | None, Field(description="everyone who was there, as the user said it; write the user by their own name in the people list")] = None,
+    count: Annotated[int | None, Field(ge=1, description="how many people were there, the user included")] = None,
+) -> dict:
+    """Who was at a recorded meeting. With people/count (only what the user said, never your guess): re-labels the transcript at once,
+    no re-transcription; voices beyond the count become S0 (not a person), words kept. Without them: just reads.
+    Returns who was recognised (heard), whom to ask the user about (ask: time, quote, maybe who), names with no voice yet, and sounds not counted."""
+    j = store.get_job(name)
+    if not j or j["status"] != "done":
+        return dict(error="没有这条，或者还没转完")
+    try:
+        return await run_in_threadpool(worker.attend, j, R.given(people, count))
+    except ValueError as e:
+        return dict(error=str(e))
 
 
 @server.tool()

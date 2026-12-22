@@ -57,29 +57,35 @@ def _session() -> requests.Session:
     return s
 
 
-def send_one(url: str, tok: str, path: Path, name: str, title: str, recorded_at: str, source_id: str = "", force: bool = False) -> dict:
+def send_one(url: str, tok: str, path: Path, name: str, title: str, recorded_at: str, source_id: str = "", force: bool = False,
+             people: list[str] | None = None, count: int | None = None) -> dict:
     with open(path, "rb") as f, _session() as http:
         r = http.post(
             f"{url}/recordings",
             headers={"Authorization": f"Bearer {tok}"},
             files={"file": (path.name, f)},
-            data={k: v for k, v in dict(name=name, title=title, recorded_at=recorded_at, source_id=source_id,
-                                         force="1" if force else "").items() if v},
+            data={k: v for k, v in dict(name=name, title=title, recorded_at=recorded_at, source_id=source_id, force="1" if force else "",
+                                         people="、".join(people or []), count=count).items() if v},
             timeout=(10, 1800),
         )
     if r.status_code == 401:
         raise UserError("nekotoba 拒绝了令牌：运行 voicememo send --login 重新存")
+    if r.status_code == 400:
+        raise UserError(f"nekotoba 没收：{r.json().get('error', r.text[:200])}")
     r.raise_for_status()
     return r.json()
 
 
-def run(cfg: C.Config, recs: list[memos.Recording], force: bool = False, log=print) -> list[dict]:
+def run(cfg: C.Config, recs: list[memos.Recording], force: bool = False, log=print, people: list[str] | None = None, count: int | None = None) -> list[dict]:
+    """people、count：这场有谁、几个人，用户说的；只能给一条录音写。"""
+    if (people or count) and len(recs) != 1:
+        raise UserError(f"参会人一次只能写给一条录音，现在选了 {len(recs)} 条：用 --id 一条一条送")
     url, tok = server_url(cfg), token()
     out = []
     for k, r in enumerate(recs, 1):
         name = naming.base_name(r.start, r.title, r.short, cfg.timezone)
         try:
-            res = send_one(url, tok, r.path, name, r.title, r.start.isoformat(), r.uid, force)
+            res = send_one(url, tok, r.path, name, r.title, r.start.isoformat(), r.uid, force, people, count)
             job = res["job"]
             log(f"[{k}/{len(recs)}] {name} → {job['status']}" + (f"（{res['note']}）" if res.get("note") else ""))
             out.append(dict(name=name, job=job["id"], status=job["status"]))

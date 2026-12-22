@@ -23,6 +23,7 @@ import yaml
 from . import store
 
 THRESHOLD = 0.76
+LIKELY = 0.65  # 他说了这个人在场：像到这个程度就算"像是他"，记成要问的，不当真
 MIN_SECONDS = 8.0
 LOCAL = Path(store.DATA) / "people.json"
 
@@ -61,12 +62,12 @@ def cluster(entries: list[dict], threshold: float = THRESHOLD) -> list[dict]:
     return people
 
 
-def entries_from(results: list[dict]) -> list[dict]:
+def entries_from(results: list[dict], least: float = MIN_SECONDS) -> list[dict]:
     out = []
     for r in results:
         secs = {s["id"]: s["seconds"] for s in r.get("speakers", [])}
         for spk, vec in (r.get("voiceprints") or {}).items():
-            if secs.get(spk, 0) >= MIN_SECONDS and np.linalg.norm(vec) > 0.5:
+            if secs.get(spk, 0) >= max(least, 0.01) and np.linalg.norm(vec) > 0.5:
                 out.append(dict(recording=r["name"], speaker=spk, seconds=secs[spk], vec=vec))
     return out
 
@@ -123,8 +124,71 @@ def _results() -> list[dict]:
     return out
 
 
+def _voiced():
+    """每条录音只留认人要用的几样，一条一条给：全部文字稿一起放在内存里要一个多 GB，那台机器只有 8 GB。"""
+    seen = set()
+    for j in store.list_jobs(100000):
+        r = store.load_result(j) if j["status"] == "done" and j["name"] not in seen else None
+        if r:
+            seen.add(j["name"])
+            yield {k: r.get(k) for k in ("name", "speakers", "voiceprints")}
+
+
+def match(voiceprints: dict[str, list[float]], people: list[dict], want=()) -> dict[str, tuple[dict, float]]:
+    """一条录音里的几个声音各是谁：号 → (人, 多像)。people 是 voices() 给的；一个人只对一个号，先对最像的。
+    平常要像到 0.76；want 里的（他说了在场的）0.65 就先对上，由用的人决定要不要问。"""
+    pairs = sorted(((float(_l2(np.asarray(v, dtype=np.float32)) @ p["vec"]), s, k) for s, v in voiceprints.items() for k, p in enumerate(people)), reverse=True)
+    out: dict[str, tuple[dict, float]] = {}
+    used = set()
+    for sim, s, k in pairs:
+        who = people[k]["name"] or people[k]["id"]
+        if s not in out and who not in used and sim >= (LIKELY if people[k]["name"] in want else THRESHOLD):
+            out[s] = (people[k], round(sim, 3))
+            used.add(who)
+    return out
+
+
+def place(result: dict) -> bool:
+    """一条录音转好了：每个声音记到人表里对得上的人名下，对不上的另起一个，还没名字。别的录音、已经记过的号都不动。
+    说不够 8 秒又对不上的不记；用户说了这场几个人的，留下的都是人，几秒也记，好填名字。
+    这次不算人的号（人数改了）从表里去掉。返回表变了没有。"""
+    rec, voice, table = result["name"], result.get("voiceprints") or {}, _load()
+    least = 0 if (result.get("given") or {}).get("count") else MIN_SECONDS
+    was = json.dumps(table, sort_keys=True)
+    for p in table:
+        p["members"] = [m for m in p.get("members", []) if m["recording"] != rec or m["speaker"] in voice]
+    here = {m["speaker"]: p["id"] for p in table for m in p["members"] if m["recording"] == rec}
+    new = {e["speaker"]: e for e in entries_from([result], 0) if e["speaker"] not in here}
+    if new:
+        found = match({s: e["vec"] for s, e in new.items()}, [p for p in voices() if p["id"] not in here.values()])
+        by_id = {p["id"]: p for p in table}
+        for s, e in new.items():
+            p, sim = found.get(s, (None, 1.0))
+            p = by_id.get(p["id"]) if p else None
+            if p is None and e["seconds"] < least:
+                continue
+            if p is None:
+                p = dict(id=f"P{1 + max([int(q['id'][1:]) for q in table if q['id'][1:].isdigit()] + [0])}", name=None, members=[])
+                table.append(p)
+            p["members"].append(dict(recording=rec, speaker=s, seconds=e["seconds"], sim=sim))
+    table = [p for p in table if p["members"] or p.get("name")]
+    if json.dumps(table, sort_keys=True) == was:
+        return False
+    for p in table:
+        p["seconds"] = round(sum(m["seconds"] for m in p["members"]), 1)
+    _save(table)
+    return True
+
+
 def rebuild() -> dict:
-    people = assign_ids(cluster(entries_from(_results())), _load())
+    old = _load()
+    people = assign_ids(cluster(entries_from(_voiced())), old)
+    by_id = {p["id"]: p for p in people}
+    for p in old:  # 说不够 8 秒、当时就对上了的，照旧
+        q = by_id.get(p["id"])
+        for m in p.get("members", []) if q else []:
+            if m["seconds"] < MIN_SECONDS and m["recording"] not in {x["recording"] for x in q["members"]}:
+                q["members"].append(m)
     saved = _save(people)
     return dict(saved=saved, people=len(people), recurring=sum(len(p["members"]) > 1 for p in people))
 
@@ -140,7 +204,7 @@ def voices() -> list[dict]:
         c = json.loads(cache.read_text(encoding="utf-8"))
         vec = c["vec"] if c.get("of") == want else {}
     if not vec:
-        by = {(e["recording"], e["speaker"]): e for e in entries_from(_results())}
+        by = {(e["recording"], e["speaker"]): e for e in entries_from(_voiced())}
         for p in people:
             es = [by[k] for k in ((m["recording"], m["speaker"]) for m in p["members"]) if k in by]
             if es:  # 一条录音最多按 5 分钟算，免得一条很长的把别的都盖住

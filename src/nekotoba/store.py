@@ -201,7 +201,7 @@ def _parse_glossary(raw: bytes) -> list[dict]:
         if isinstance(x, str):
             x = {"term": x}
         if isinstance(x, dict) and str(x.get("term", "")).strip():
-            out.append({k: str(v) for k, v in x.items() if v is not None})
+            out.append({k: [str(i) for i in v] if isinstance(v, list) else str(v) for k, v in x.items() if v is not None})
     return out
 
 
@@ -215,6 +215,23 @@ def save_glossary(items: list[dict]) -> str:
     d.makedirs("")
     d.put("glossary.yaml", raw, "application/yaml")
     return "已写进 WebDAV"
+
+
+def glossary_add(items: list[dict], term: str, note: str | None = None, heard: list[str] | None = None, keep: list[str] | None = None) -> None:
+    """加一个词，或给已有的词补说明（就地改）。heard：总被听成的写法；keep：听着一样、不许动的写法。同一个写法只能在一边，后说的算。"""
+    x = next((x for x in items if x["term"] == term), None)
+    if x is None:
+        items.append(x := {"term": term})
+    if note:
+        x["note"] = note
+    for k, other, v in (("heard", "keep", heard), ("keep", "heard", keep)):
+        v = [s.strip() for s in v or [] if s.strip() and s.strip() != term]
+        if v:
+            x[k] = list(dict.fromkeys([*x.get(k, []), *v]))
+            x[other] = [s for s in x.get(other, []) if s not in v]
+    for k in ("heard", "keep"):
+        if not x.get(k):
+            x.pop(k, None)
 
 
 def glossary_context(items: list[dict]) -> tuple[str, str]:

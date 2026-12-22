@@ -395,11 +395,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all", action="store_true", help="不限时间（初始化用）")
     sp.add_argument("--yes", action="store_true", help="确认发送")
     sp.add_argument("--force", action="store_true", help="服务上已有同名的也重转")
+    sp.add_argument("--with", dest="people", nargs="+", default=[], metavar="名字", help="这场有谁（用户说的；一次只能给一条录音写）")
+    sp.add_argument("--count", type=int, help="这场一共几个人，连用户自己；多出来的声音不算人")
     sp.add_argument("--login", action="store_true", help="把 nekotoba 的令牌存进钥匙串（提示输入，不回显）")
 
     sp = sub.add_parser("meet", help="开会：收麦克风，边开边看谁说了什么（nekotoba 服务）；Ctrl-C 散会")
     sp.add_argument("title", nargs="?", default="会议", help="会议名字")
     sp.add_argument("--with", dest="people", nargs="+", default=[], metavar="名字", help="参会的人；不写就拿人表里所有有名字的人来比")
+    sp.add_argument("--count", type=int, help="一共几个人，连自己；多出来的声音不算人")
     sp.add_argument("--mic", help="用哪个麦克风（编号或名字，见 --mics）；默认用系统的")
     sp.add_argument("--mics", action="store_true", help="列出麦克风")
     sp.add_argument("--file", help="不收麦克风，把一条录音按原速放一遍（试用）")
@@ -426,7 +429,7 @@ def cmd_send(args, cfg: C.Config) -> int:
     if not args.yes:
         print("这只是计划，还没有发送。确认后加 --yes 再运行一次。")
         return 0
-    out = send.run(cfg, recs, force=args.force)
+    out = send.run(cfg, recs, force=args.force, people=args.people, count=args.count)
     bad = [x for x in out if x.get("error")]
     print(f"送出 {len(out) - len(bad)} 条" + (f"，失败 {len(bad)} 条" if bad else "") + "。进度看服务的 /jobs 或 MCP 的 status。")
     return 1 if bad else 0
@@ -439,7 +442,7 @@ def cmd_meet(args, cfg: C.Config) -> int:
         return meet.mics()
     if args.resend:
         return meet.resend(send.server_url(cfg), send.token())
-    return meet.run(cfg, args.title, args.people, args.mic, args.file)
+    return meet.run(cfg, args.title, args.people, args.mic, args.file, args.count)
 
 
 def cmd_nekotoba_mcp(args, cfg: C.Config) -> int:

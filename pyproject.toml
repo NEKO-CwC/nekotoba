@@ -13,6 +13,7 @@ dependencies = [
 [project.optional-dependencies]
 # 服务端（容器里用）。torch 和 qwen-asr 在 Dockerfile 里按 CUDA 版本单独装。
 server = [
+  "pypinyin>=0.53",
   "pyyaml",
   "scipy",
   "scikit-learn",

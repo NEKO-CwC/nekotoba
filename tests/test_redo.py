@@ -66,7 +66,7 @@ def service(tmp_path, monkeypatch):
     def run(*turns):
         """转一遍录音 r，里面依次是这些人在说话。"""
         chunks, words, embed = talk(*turns)
-        monkeypatch.setattr(M, "transcribe", lambda wav, ctx, log: (chunks, words, {}))
+        monkeypatch.setattr(M, "transcribe", lambda wav, ctx, log, spell: (chunks, words, {}))
         monkeypatch.setattr(M, "embed", embed)
         store.add_job("r", ".m4a", b"x", {})
         job = store.claim_next()

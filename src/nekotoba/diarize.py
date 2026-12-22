@@ -242,6 +242,26 @@ def refit(us: list[dict], E: np.ndarray, voices: dict[str, list[float]], words: 
     return _viterbi(us, E, C, *(PARAMS[k] for k in ("beta", "c_run", "c_gap")), lean=lean), C
 
 
+def segments(text: str, words: list[list], starts: list[int | None]) -> list[dict]:
+    """同一个人连着说的并成一段。words：[起, 止, 词, 号]；文字取原文（保留标点和英文空格），starts 是每个词在原文里的起点。"""
+    pos, last = [], 0
+    for q in starts:
+        last = q if q is not None else last
+        pos.append(last)
+    segs = []
+    for wi, (a, b, _, s) in enumerate(words):
+        if segs and segs[-1]["speaker"] == s:
+            segs[-1]["end"] = max(segs[-1]["end"], b)
+        else:
+            segs.append(dict(speaker=s, start=a, end=b, w0=wi))
+    out = []
+    for k, sg in enumerate(segs):
+        lo = pos[sg["w0"]] if k else 0
+        hi = pos[segs[k + 1]["w0"]] if k + 1 < len(segs) else len(text)
+        out.append(dict(i=k + 1, speaker=sg["speaker"], start=round(sg["start"], 2), end=round(sg["end"], 2), text=text[lo:hi].replace("\n", "").strip()))
+    return out
+
+
 def assemble(chunks, words, toks, text, starts, us, path, C, ids: list[str] | None = None) -> dict:
     """拼成结果：说话人按说话总时长编号 S1、S2…（重转的给 ids，沿用原来的号，
     这次没说话的人也留着他的声纹，下次再转还认得）；段落文字取原文（保留标点和英文空格）。"""
@@ -261,31 +281,14 @@ def assemble(chunks, words, toks, text, starts, us, path, C, ids: list[str] | No
         secs[s] = secs.get(s, 0.0) + max(0.0, b - a)
     order = sorted(secs, key=lambda s: -secs[s])
     name = {s: ids[s] if ids else f"S{k + 1}" for k, s in enumerate(order)}
-    pos, last = [], 0
-    for q in starts:
-        last = q if q is not None else last
-        pos.append(last)
-    segs = []
-    for wi, (a, b, w) in enumerate(words):
-        s = name[raw_spk[wi]]
-        if segs and segs[-1]["speaker"] == s:
-            segs[-1]["end"] = max(segs[-1]["end"], b)
-            segs[-1]["_w1"] = wi
-        else:
-            segs.append(dict(speaker=s, start=a, end=b, _w0=wi, _w1=wi))
-    for k, sg in enumerate(segs):
-        lo = pos[sg["_w0"]] if k else 0
-        hi = pos[segs[k + 1]["_w0"]] if k + 1 < len(segs) else len(text)
-        sg["text"] = text[lo:hi].replace("\n", "").strip()
-        sg["i"] = k + 1
-        sg["start"], sg["end"] = round(sg["start"], 2), round(sg["end"], 2)
-        del sg["_w0"], sg["_w1"]
+    named = [[a, b, w, name[s]] for (a, b, w), s in zip(words, raw_spk)]
+    segs = segments(text, named, starts)
     if ids:
         name = dict(enumerate(ids))
     voice = {name[s]: [round(float(x), 4) for x in C[s]] for s in (name if ids else order) if s < len(C)}
     return dict(
         speakers=[dict(id=name[s], seconds=round(secs[s], 1)) for s in order],
-        segments=[{k: sg[k] for k in ("i", "speaker", "start", "end", "text")} for sg in segs],
-        words=[[round(a, 3), round(b, 3), w, name[s]] for (a, b, w), s in zip(words, raw_spk)],
+        segments=segs,
+        words=[[round(a, 3), round(b, 3), w, s] for a, b, w, s in named],
         voiceprints=voice,
     )
