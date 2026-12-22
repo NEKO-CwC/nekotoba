@@ -86,8 +86,9 @@ def run_one(job: dict) -> None:
         **res,
         stats=st,
     )
-    if told.get("count"):
-        R.seat(result, told["count"], R.known(result))
+    if told:
+        R.arrange(result, (us, E))
+    store.save_pieces(jid, us, E)
     p = store.save_result(jid, result)
     meta = dict(job["meta"])
     meta["dav_pending"] = store.now()  # 写完才去掉；服务中途停了，重启后照这个补写
@@ -128,7 +129,7 @@ def attend(job: dict, told: dict) -> dict:
     if told:
         r["given"] = told = {**(r.get("given") or {}), **told}
         told = R.given(told.get("people"), told.get("count"))
-        R.seat(r, told.get("count"), R.known(r))
+        R.arrange(r, store.load_pieces(job["id"]))
         store.save_result(job["id"], r)
         meta = {**store.get_job(job["id"])["meta"], **told, "dav_pending": store.now()}
         store.update(job["id"], meta=json.dumps(meta, ensure_ascii=False))

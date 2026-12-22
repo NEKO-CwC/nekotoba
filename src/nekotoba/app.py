@@ -287,8 +287,10 @@ async def attendees(
     count: Annotated[int | None, Field(ge=1, description="how many people were there, the user included")] = None,
 ) -> dict:
     """Who was at a recorded meeting. With people/count (only what the user said, never your guess): re-labels the transcript at once,
-    no re-transcription; voices beyond the count become S0 (not a person), words kept. Without them: just reads.
-    Returns who was recognised (heard), whom to ask the user about (ask: time, quote, maybe who; by "only one left" means by elimination, not by voice), names with no voice yet, and sounds not counted."""
+    no re-transcription; voices beyond the count become S0 (not a person), words kept. Listed people who were not recognised are looked
+    for by voiceprint inside the other voices, and get their own words back. Without people/count: just reads.
+    Returns who was recognised (heard), whom to ask the user about (ask: time, quote, maybe who; by "only one left" means by elimination, not by voice),
+    names not matched (not_heard; of these, sought: looked for by voiceprint, not there; no_voice_yet: the people list has no voice for them), and sounds not counted."""
     j = store.get_job(name)
     if not j or j["status"] != "done":
         return dict(error="没有这条，或者还没转完")

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 
 PARAMS = {"merge": 0.80, "split": 0.62, "split_min": 12.0, "min_spk": 4.0, "beta": 18.0, "c_run": 8.0, "c_gap": 1.0}
+SEEK = {"alike": 0.5, "clear": 0.08, "seed": 6.0, "least": 8.0, "same": 0.65, "lean": 0.1}
 PUN = re.compile(r'[\s，。？！、；：…—·~,.?!;:“”"\'‘’()（）《》〈〉\[\]【】<>/\\|*#@_+=`-]')
 END = re.compile(r"[。？！?!]")
 MID = re.compile(r"[，、；：,;:]")
@@ -240,6 +241,56 @@ def refit(us: list[dict], E: np.ndarray, voices: dict[str, list[float]], words: 
         return np.zeros(0, int), C
     lean = 0.1 * (_who_was(us, words, list(voices))[:, None] == np.arange(len(C)))
     return _viterbi(us, E, C, *(PARAMS[k] for k in ("beta", "c_run", "c_gap")), lean=lean), C
+
+
+def _look(us: list[dict], E: np.ndarray, C: np.ndarray, lost: dict[str, np.ndarray]) -> tuple[np.ndarray, dict[str, dict]]:
+    """lost 里每个人（名字 → 在别的录音里的声纹，一行一个）在这场里有没有。
+    先挑出明显更像这个人、不像已有几个声音的小段，再按这场里的声音修几遍（换了房间、离得远，声音会偏）。
+    返回 已有的和这几个人修过的声纹、各人的凭据：一共几秒、这些小段合起来和本人有多像。"""
+    d = np.array([u["t1"] - u["t0"] for u in us])
+    big = (np.linalg.norm(E, axis=1) > 0.5) & (d >= 0.8)
+    near = (E @ C.T).max(1)
+    lead = lambda v: d[big & (E @ v >= SEEK["alike"]) & (E @ v >= near + SEEK["clear"])].sum()  # noqa: E731
+    base = np.stack([*C, *(max(l2(np.atleast_2d(v)), key=lead) for v in lost.values())])  # 一个人有几份声纹的，用这场里最对得上的那份
+    now, k0 = base.copy(), len(C)
+    for _ in range(8):
+        S = E @ now.T
+        top, two = S.argmax(1), np.sort(S, 1)[:, -2:]
+        sure = big & (two[:, 1] >= SEEK["alike"]) & (two[:, 1] - two[:, 0] >= SEEK["clear"])
+        mine = [sure & (top == i) for i in range(len(now))]
+        for i, m in enumerate(mine):
+            if d[m].sum() >= SEEK["seed"]:
+                now[i] = l2(l2((E[m] * d[m][:, None]).sum(0)) + 0.5 * base[i])
+    out = {}
+    for i, name in enumerate(lost, k0):
+        m = mine[i]
+        own = l2((E[m] * d[m][:, None]).sum(0))
+        out[name] = dict(i=i, seconds=float(d[m].sum()), alike=float(own @ base[i]), voice=own)
+    return now, out
+
+
+def seek(us: list[dict], E: np.ndarray, path: np.ndarray, C: np.ndarray, lost: dict[str, np.ndarray]) -> tuple[np.ndarray, dict[str, dict]]:
+    """名单里有、却没分出来的人，拿声纹在这场里再找一遍：说得少的人常被并进说得多的人里
+    （2026-09-21 一场 3 小时 37 分的会，七个人只分出三个）。
+    攒够几秒、合起来又确实像本人的才算找到；找到的从别人那里分出来，别人之间的话不动。
+    返回 每小段的人号（找到的接在 C 后面排）、找到了谁：名字 → 人号、几秒、多像、在这场里的声纹。"""
+    if not us or not lost:
+        return path, {}
+    now, seen = _look(us, E, C, lost)
+    seen = {n: x for n, x in seen.items() if x["seconds"] >= SEEK["least"] and x["alike"] >= SEEK["same"]}
+    if not seen:
+        return path, {}
+    V, k0 = now[[*range(len(C)), *(x["i"] for x in seen.values())]], len(C)
+    lean = SEEK["lean"] * (path[:, None] == np.arange(len(V)))
+    new = _viterbi(us, E, V, *(PARAMS[k] for k in ("beta", "c_run", "c_gap")), lean=lean)
+    new = np.where(new >= k0, new, path)
+    d = np.array([u["t1"] - u["t0"] for u in us])
+    big = (np.linalg.norm(E, axis=1) > 0.5) & (d >= 0.8)
+    out = {}
+    for k, (n, x) in enumerate(seen.items(), k0):
+        m = new == k
+        out[n] = dict(i=k, seconds=float(d[m].sum()), alike=x["alike"], voice=l2((E[m & big] * d[m & big][:, None]).sum(0)))
+    return new, out
 
 
 def segments(text: str, words: list[list], starts: list[int | None]) -> list[dict]:

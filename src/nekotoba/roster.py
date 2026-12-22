@@ -1,5 +1,8 @@
 """这场有谁、几个人：用户说了算，这里只管把每句话对到人。
 
+名单里有、却没听出来的，拿人表里的声纹在这场里再找一遍（find）：说得少的人常被并进说得多的人里。
+找过也没有的就写"没听到"，不硬安：把别人的话算到没来的人头上，比没认出来更糟。
+
 用户给人数和名单（可以只给一样）。多出来的号不算人：和留下的某个人很像，多半是一个人被拆成了两个，并给他；
 不然标成 S0（其他声音：车载导航、外放的视频、路过的人、电话那头），字都留着，另附时间和一句原话，拿不准的好去问。
 2026-12-22 看过 21 个说话很少的号：导航、视频、杂音占一多半，也有真人只说了十几秒，所以不悄悄扔，也不硬塞给最像的人。
@@ -15,7 +18,7 @@ from collections.abc import Iterable
 import numpy as np
 
 from . import people as P
-from .diarize import segments, tokenize
+from .diarize import _who_was, seek, segments, tokenize
 
 OTHER = "S0"
 OTHER_NAME = "其他声音"
@@ -41,6 +44,66 @@ def known(r: dict) -> set[str]:
     except Exception as e:  # 人表一时读不到：只按说话多少排
         print(f"排人的时候没读到人表：{e}", flush=True)
         return set()
+
+
+def missing(voice: dict[str, list[float]], names: list[str]) -> dict[str, np.ndarray]:
+    """他说了在场、这几个声音里却没有的人：名字 → 人表里的声纹（一行一份）。人表里还没有声音的，没法找，不在内。"""
+    try:
+        have = [p for p in P.voices() if p["name"] in names]
+    except Exception as e:
+        print(f"找人的时候没读到人表：{e}", flush=True)
+        return {}
+    here = {p["name"] for p, _ in P.match(voice, have, names).values()}
+    return {n: np.stack([p["vec"] for p in have if p["name"] == n]) for n in names if n not in here and any(p["name"] == n for p in have)}
+
+
+def find(r: dict, pieces: tuple[list[dict], np.ndarray] | None) -> None:
+    """名单里有、却没听出来的人，拿人表里的声纹在这场里再找一遍（就地改）。找到的另给一个号，原先在谁名下记在 found 里，
+    名单改了就原样退回去；找过、没听到的记在 sought 里。pieces：每小段的起止和声纹；旧录音没存，就不找。"""
+    words, voice, was = r["words"], r["voiceprints"], r.pop("found", [])
+    r.pop("sought", None)
+    for x in was:
+        del voice[x["id"]]
+        for a, b, s in x["words"]:
+            for w in words[a: b + 1]:
+                w[3] = s
+    lost = missing(voice, (r.get("given") or {}).get("people", []))
+    ids, got = list(voice), {}
+    us, E = pieces or ([], None)
+    if lost and ids and us:
+        path, got = seek(us, E, _who_was(us, words, ids), np.asarray(list(voice.values()), dtype=np.float64), lost)
+        at = np.array([u["t0"] for u in us])
+        of = path[np.maximum(np.searchsorted(at, [(w[0] + w[1]) / 2 for w in words], side="right") - 1, 0)]  # 每个词落在哪一小段
+        used = {x["name"]: x["id"] for x in was}  # 同一个人还用上回的号；换了人就不许用回去，人表是照号记的
+        nxt = 1 + max(int(s[1:]) for s in [*ids, *used.values()])
+        for name, x in got.items():
+            runs: list[list] = []
+            for i in np.where(of == x["i"])[0].tolist():
+                if runs and runs[-1][1] == i - 1 and runs[-1][2] == words[i][3]:
+                    runs[-1][1] = i
+                else:
+                    runs.append([i, i, words[i][3]])
+            x.update(id=used.get(name) or f"S{nxt}", words=runs)
+            nxt += name not in used
+            voice[x["id"]] = [round(float(v), 4) for v in x["voice"]]
+        for x in got.values():
+            for a, b, _ in x["words"]:
+                for w in words[a: b + 1]:
+                    w[3] = x["id"]
+        r["sought"] = [n for n in lost if n not in got]
+    if got:
+        r["found"] = [dict(id=x["id"], name=n, seconds=round(x["seconds"], 1), alike=round(x["alike"], 2), words=x["words"]) for n, x in got.items()]
+    if was or got:
+        _rebuild(r)
+
+
+def arrange(r: dict, pieces: tuple[list[dict], np.ndarray] | None = None) -> None:
+    """照他说的名单和人数（r 的 given）排一遍，就地改。先把上回改的都退回去，再找名单里没听出来的，最后按人数收。"""
+    count = (r.get("given") or {}).get("count")
+    seat(r, None)
+    find(r, pieces)
+    if count:
+        seat(r, count, known(r))
 
 
 def _seconds(words: list[list]) -> dict[str, float]:
@@ -126,7 +189,9 @@ def roll(r: dict) -> dict:
     if len(ask) == 1 and len(left) == 1 and "maybe" not in ask[0]:  # 就剩一个声音、一个名字：排除出来的，不是声音像
         ask[0].update(maybe=left[0], by="only one left")
     others = [{k: x[k] for k in ("seconds", "at", "text")} for x in r.get("aside", []) if x["into"] == OTHER]
-    return dict(count=told.get("count"), told=told.get("people", []), voices=len(r["speakers"]), heard=heard, ask=ask, not_heard=left, others=others)
+    return dict(count=told.get("count"), told=told.get("people", []), voices=len(r["speakers"]), heard=heard, ask=ask, not_heard=left,
+                sought=[n for n in left if n in r.get("sought", [])],  # 有声纹，在这场里找过，没有
+                no_voice_yet=[n for n in left if not any(p.get("name") == n and p.get("members") for p in table)], others=others)
 
 
 def tell(x: dict, clock) -> str:
@@ -139,7 +204,9 @@ def tell(x: dict, clock) -> str:
         out.append(f"要问：{q['speaker']}" + (f"（{q['person']}）" if q["person"] else "") + f"说了 {clock(q['seconds'])}，{said(q)}"
                    + ("" if not q.get("maybe") else f"，名单里只剩{q['maybe']}没对上，要他点头" if q.get("by") else f"，声音像{q['maybe']}，要他点头"))
     if x["not_heard"]:
-        out.append(f"没对上声音的名字：{'、'.join(x['not_heard'])}")
+        why = {**{n: "还没找过" for n in x["not_heard"]}, **{n: "拿声纹找过，没听到" for n in x["sought"]}, **{n: "人表里还没有这个声音" for n in x["no_voice_yet"]},
+               **{q["maybe"]: "等他点头" for q in x["ask"] if q.get("maybe")}}
+        out.append("没对上声音的名字：" + "、".join(f"{n}（{why[n]}）" for n in x["not_heard"]))
     for q in x["others"]:
         out.append(f"没算人的声音：{q['seconds']:.0f} 秒，{said(q)}")
     return "\n".join(out)

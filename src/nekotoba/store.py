@@ -135,6 +135,25 @@ def load_result(job: dict) -> dict | None:
     return json.loads(Path(job["result"]).read_text(encoding="utf-8"))
 
 
+def save_pieces(jid: str, us: list[dict], E) -> None:
+    """每小段的起止和声纹，只留在服务本地：转完才知道有谁在场时，不用重转也能在这场里找人（roster.find）。一小时约 2 MB。"""
+    import numpy as np
+
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    np.savez(RESULTS / f"{jid}.pieces.npz", t=np.array([(u["t0"], u["t1"]) for u in us]).reshape(-1, 2), pun=np.array([u["pun"] for u in us], dtype=str), E=np.asarray(E, dtype=np.float16))
+
+
+def load_pieces(jid: str):
+    """→ (小段, 声纹)；2026-12-23 以前转的没有存，给 None。"""
+    import numpy as np
+
+    p = RESULTS / f"{jid}.pieces.npz"
+    if not p.exists():
+        return None
+    with np.load(p) as z:
+        return [dict(t0=a, t1=b, pun=c) for (a, b), c in zip(z["t"].tolist(), z["pun"].tolist())], z["E"].astype(np.float64)
+
+
 # ---- WebDAV ----
 
 def dav():
