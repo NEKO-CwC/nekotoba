@@ -67,7 +67,7 @@ class Gpu:
 
     def _await_writer(self, proc, lis) -> None:
         """等它装好。中途又重开了一个的话，这个就算了。"""
-        threading.Thread(target=lambda: (proc.wait(), lis.close()), daemon=True).start()
+        threading.Thread(target=lambda: (proc.wait(), lis.close(), self._reopen(proc)), daemon=True).start()
         try:
             conn = lis.accept()
             msg = conn.recv()
@@ -84,6 +84,17 @@ class Gpu:
                 self.state = msg.get("error", "写字模型没装上")
                 self._kill(proc)
                 self._proc = None
+
+    def _reopen(self, proc) -> None:
+        """这个写字进程装好以后又没了：收掉它剩下的，马上重开一个，不等下一次用到。已经换过的、本来就没装上的不管。"""
+        with self._change:
+            if proc is not self._proc or not self.ready.is_set():
+                return
+            print("写字进程没了，重开一个", flush=True)
+            self.ready.clear()
+            self._kill(proc)
+            self._proc = self._conn = None
+            self.start_writer()
 
     @staticmethod
     def _kill(proc) -> None:
@@ -115,7 +126,7 @@ class Gpu:
             if not self.ready.wait(240):
                 raise RuntimeError(self.state)
             with self._talk:
-                conn = self._conn
+                conn, proc = self._conn, self._proc
                 if conn is None:
                     continue
                 try:
@@ -124,11 +135,7 @@ class Gpu:
                 except (EOFError, OSError):
                     msg = None
             if msg is None:
-                with self._change:
-                    self.ready.clear()
-                    if self._proc:
-                        self._kill(self._proc)
-                    self._proc = self._conn = None
+                self._reopen(proc)
                 if attempt == 2:
                     raise RuntimeError("写字进程连着断了两次")
                 continue

@@ -1,11 +1,12 @@
 """开会的开始、散会、断线、让路、记名字：显卡换成假的。"""
 
 import json
+import os
 import shutil
+import signal
 import sys
 import threading
 import time
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -153,30 +154,52 @@ def test_meeting_pauses_alignment_in_place():
     assert len(out[0]["bad"]) == 1 and "第 2 块" in out[0]["bad"][0]  # 一段对不上，别的照样有
 
 
-def test_writer_leaves_when_its_engine_dies(monkeypatch):
-    """算字的是 vLLM 自己再开的一个进程。它死了，写字进程要跟着退，主进程才会重开一个；别的错只报回去，接着干。"""
-    from nekotoba import writer
+ENGINE = '''
+import multiprocessing, os, time, types
+class Qwen3ASRModel:
+    """假的模型，真的进程：引擎是另开的一个进程，它死了，这边和 vLLM 一样一直等下去。"""
+    @classmethod
+    def LLM(cls, **kw):
+        me = cls()
+        me.engine = multiprocessing.get_context("spawn").Process(target=time.sleep, args=(600,))
+        me.engine.start()
+        open(os.environ["ENGINES"], "a").write(f"{me.engine.pid}\\n")
+        return me
+    def transcribe(self, audio, language, context):
+        if context[0] == "坏":
+            raise ValueError("这段算不出来")
+        if context[0] == "写到一半" and len(open(os.environ["ENGINES"]).readlines()) == 1:
+            open(os.environ["ENGINES"] + ".busy", "w").close()
+            time.sleep(600)
+        return [types.SimpleNamespace(text="好") for _ in audio]
+'''
 
-    class EngineDeadError(Exception):
-        pass
 
-    trouble = iter([None, ValueError("这段算不出来"), None, EngineDeadError("EngineCore"), None])  # 第一个是开工前的热身
+def test_a_dead_engine_brings_a_new_writer(tmp_path, monkeypatch):
+    """算字的是 vLLM 自己再开的一个进程。它死了要重开一个再试，写到一半时死的也一样；别的错只报回去。"""
+    pids, clip = tmp_path / "engines", [np.zeros(SR, np.float32)]
+    (tmp_path / "qwen_asr").mkdir()
+    (tmp_path / "qwen_asr" / "__init__.py").write_text(ENGINE, encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path), *sys.path]))
+    monkeypatch.setenv("ENGINES", str(pids))
+    kill = lambda: os.kill(int(pids.read_text().split()[-1]), signal.SIGKILL)  # noqa: E731
 
-    class Model:
-        LLM = classmethod(lambda cls, **kw: cls())
+    def until(ok, s=20):
+        end = time.time() + s
+        while not ok():
+            assert time.time() < end, "等不到"
+            time.sleep(0.02)
 
-        def transcribe(self, audio, language, context):
-            if e := next(trouble):
-                raise e
-            return [SimpleNamespace(text="好") for _ in audio]
-
-    class Conn:
-        said, recv = [], staticmethod(lambda: ([np.zeros(16000, np.float32)], ""))
-        send = said.append
-
-    monkeypatch.setitem(sys.modules, "qwen_asr", SimpleNamespace(Qwen3ASRModel=Model))
-    monkeypatch.setattr(writer, "Client", lambda *a, **k: Conn)
-    monkeypatch.setenv("NEKOTOBA_WRITER_SOCK", "x")
-    monkeypatch.setenv("NEKOTOBA_WRITER_KEY", "00")
-    assert writer.main() == 1
-    assert [next(iter(m)) for m in Conn.said] == ["ready", "error", "texts"]
+    g = Gpu()
+    try:
+        threading.Thread(target=lambda: (until((tmp_path / "engines.busy").exists), kill()), daemon=True).start()
+        assert g._write(clip, "写到一半") == ["好"] and len(pids.read_text().split()) == 2
+        with pytest.raises(RuntimeError, match="算不出来"):
+            g._write(clip, "坏")
+        assert g._write(clip, "") == ["好"] and len(pids.read_text().split()) == 2  # 这种错不用重开
+        kill()  # 闲着的时候死了：马上重开，不等下一次用到
+        until(lambda: len(pids.read_text().split()) == 3 and g.ready.is_set())
+        assert g._write(clip, "") == ["好"]
+    finally:
+        g.ready.clear()  # 不然它又会重开
+        g._kill(g._proc)
