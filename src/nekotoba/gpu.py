@@ -29,6 +29,17 @@ class Interrupted(Exception):
     """要开会了，手上的先放下。"""
 
 
+def echoes(text: str, context: str, run: int = 3) -> bool:
+    """写出来的是不是词表本身。模型偶尔不写听到的，把 context 照着念一遍（2026-12-22：437 段里 3 段，真话全丢了）。
+    照词表的顺序连着念出 run 个词就算；词表不到 run 个词的，整个念出来才算。"""
+    terms = [t for t in context.split("、") if t]
+    if len(terms) < 2:
+        return False
+    run = min(run, len(terms))
+    flat = "".join(text.split())
+    return any("".join("、".join(terms[i: i + run]).split()) in flat for i in range(len(terms) - run + 1))
+
+
 class Gpu:
     def __init__(self):
         self.meeting = threading.Event()  # 有会在开（或正要开）
@@ -96,7 +107,18 @@ class Gpu:
             self.state = "写字模型让出了显卡"
 
     def write(self, clips: list[np.ndarray], context: str = "") -> list[str]:
-        """一次写几段。写字进程死了就重开一个再试一次。"""
+        """一次写几段。把词表念了出来的那几段，不带词表重写。"""
+        context = context[: S.CONTEXT_CHARS]
+        texts = self._write(clips, context)
+        bad = [i for i, t in enumerate(texts) if echoes(t, context)]
+        if bad:
+            print(f"有 {len(bad)} 段把词表念了出来，不带词表重写", flush=True)
+            for i, t in zip(bad, self._write([clips[i] for i in bad], "")):
+                texts[i] = t
+        return texts
+
+    def _write(self, clips: list[np.ndarray], context: str) -> list[str]:
+        """写字进程死了就重开一个再试一次。"""
         if not clips:
             return []
         for attempt in (1, 2):
@@ -109,7 +131,7 @@ class Gpu:
                 if conn is None:
                     continue
                 try:
-                    conn.send(([np.asarray(c, dtype=np.float32) for c in clips], context[: S.CONTEXT_CHARS]))
+                    conn.send(([np.asarray(c, dtype=np.float32) for c in clips], context))
                     msg = conn.recv()
                 except (EOFError, OSError):
                     msg = None
