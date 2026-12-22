@@ -14,7 +14,7 @@ pytest.importorskip("sklearn")
 from nekotoba import live as L  # noqa: E402
 from nekotoba import people as P  # noqa: E402
 from nekotoba import store  # noqa: E402
-from nekotoba.gpu import Gpu, Interrupted  # noqa: E402
+from nekotoba.gpu import Gpu  # noqa: E402
 from nekotoba.meeting import SR  # noqa: E402
 from test_meeting import V, embed, talk, transcribe, vad  # noqa: E402
 
@@ -120,14 +120,32 @@ def test_names_told_in_the_meeting_reach_the_people_table(live, monkeypatch):
     assert by == {"S2": "张三", "S1": "王五", "S3": None}  # 没人说过是谁的，不猜
 
 
-def test_meeting_interrupts_alignment():
-    g = Gpu()
-    g.meeting.set()
-    with pytest.raises(Interrupted):
-        g.align(np.zeros(SR, np.float32), [(0, SR)], ["你好"])
-    done = []
-    threading.Thread(target=lambda: (g.wait_turn(), done.append(1)), daemon=True).start()
-    time.sleep(0.1)
-    assert not done  # 在开会，等着
+class FakeAligner:
+    """每段声音给一个词；第 3 段对不上。"""
+
+    def __init__(self, seen, gate):
+        self.seen, self.gate = seen, gate
+
+    def __call__(self, clip, text):
+        self.seen.append(text)
+        self.gate(len(self.seen))
+        if text == "坏":
+            raise ValueError("对不上")
+        return [(0.5, 1.0, text)]
+
+
+def test_meeting_pauses_alignment_in_place():
+    """会一开，对时间停在原地；散会接着做，做过的不重做，写字的一直不用让位。"""
+    g, seen = Gpu(), []
+    g._al = FakeAligner(seen, lambda n: g.meeting.set() if n == 2 else None)  # 对到第 2 段时会开了
+    g.ready.set()
+    spans, out = [(i * SR, (i + 1) * SR) for i in range(5)], []
+    threading.Thread(target=lambda: out.append(g.align(np.zeros(5 * SR, np.float32), spans, ["甲", "乙", "坏", " ", "丁"])), daemon=True).start()
+    until(lambda: len(seen) == 2)
+    time.sleep(0.2)
+    assert seen == ["甲", "乙"] and not out and g.ready.is_set()
     g.meeting.clear()
-    until(lambda: done, 2)
+    until(lambda: out)
+    assert seen == ["甲", "乙", "坏", "丁"]  # 空的跳过
+    assert out[0]["words"] == [[0.5, 1.0, "甲"], [1.5, 2.0, "乙"], [4.5, 5.0, "丁"]]
+    assert len(out[0]["bad"]) == 1 and "第 2 块" in out[0]["bad"][0]  # 一段对不上，别的照样有

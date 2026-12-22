@@ -33,6 +33,10 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install ".[server]"
 
+# 显存按需拼接，少碎片。2026-12-22 实测（WSL2 里能用）：不开，三个模型一起转录音时峰值 5.91 GB，正好顶到上限；开了 5.72 GB。
+# 放在最后：改它不会重装上面那几层。
+ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=4).status == 200 else 1)"

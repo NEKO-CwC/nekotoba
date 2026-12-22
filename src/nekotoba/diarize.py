@@ -255,3 +255,37 @@ def assemble(chunks, words, toks, text, starts, us, path, C) -> dict:
         words=[[round(a, 3), round(b, 3), w, name[s]] for (a, b, w), s in zip(words, raw_spk)],
         voiceprints=voice,
     )
+
+
+def keep_numbers(new: dict, old: dict) -> dict:
+    """同一条录音重转以后，沿用上一版的编号。
+
+    S1、S2 是按说话总时长排的，重转以后时长差一点，两个人就可能对调，人表里记的"这条录音的 S2 是谁"
+    会安到别人头上。这里看同一时刻是谁在说话，把号对回去；这次多出来的人用没用过的号。"""
+    from scipy.optimize import linear_sum_assignment
+
+    n = int(max([s["end"] for r in (old, new) for s in r.get("segments", [])] + [0.0]) * 10) + 2
+
+    def paint(r):  # 每 0.1 秒是谁在说
+        ids = [s["id"] for s in r.get("speakers", [])]
+        v = np.full(n, -1)
+        for s in r.get("segments", []):
+            if s["speaker"] in ids:
+                v[int(s["start"] * 10): int(s["end"] * 10) + 1] = ids.index(s["speaker"])
+        return ids, v
+
+    (was, a), (now, b) = paint(old), paint(new)
+    if not was or not now:
+        return new
+    both = np.zeros((len(was), len(now)))
+    np.add.at(both, (a[(a >= 0) & (b >= 0)], b[(a >= 0) & (b >= 0)]), 1)
+    to = {now[j]: was[i] for i, j in zip(*linear_sum_assignment(-both)) if both[i, j] > 0.5 * min((a == i).sum(), (b == j).sum())}
+    free = (f"S{k}" for k in range(1, 10**6) if f"S{k}" not in was)
+    to.update({x: next(free) for x in now if x not in to})
+    return dict(
+        new,
+        speakers=[dict(s, id=to[s["id"]]) for s in new["speakers"]],
+        segments=[dict(s, speaker=to[s["speaker"]]) for s in new["segments"]],
+        words=[[*w[:3], to[w[3]]] for w in new["words"]],
+        voiceprints={to[k]: v for k, v in new["voiceprints"].items()},
+    )

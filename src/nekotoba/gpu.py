@@ -1,13 +1,11 @@
 """显卡归谁用。
 
-一直在卡上的：写字（单独的进程，约 3.6 GB）、声纹（主进程，上限 700 MB）。
-只在转整条录音时上卡的：对时间（单独的进程，约 3.4 GB）。它上来之前写字要先关掉，用完再开。
-开会优先：会一开，旧录音就停在原地等；正在对时间的话，立刻打断，把写字的装回来。
+三个模型一直都在卡上，谁也不用让谁：写字（单独的进程，约 3.6 GB）；声纹和对时间（主进程，合起来有上限）。
+开会优先：会一开，旧录音做完手上这一小步（最多几秒）就停在原地等，散会接着做。
 """
 
 from __future__ import annotations
 
-import json
 import os
 import secrets
 import signal
@@ -23,10 +21,6 @@ import numpy as np
 from . import settings as S
 
 SR = 16000
-
-
-class Interrupted(Exception):
-    """要开会了，手上的先放下。"""
 
 
 def echoes(text: str, context: str, run: int = 3) -> bool:
@@ -52,6 +46,8 @@ class Gpu:
         self._vp = None
         self._vp_lock = threading.Lock()
         self._vad = None
+        self._al = None
+        self._al_lock = threading.Lock()
 
     # ---- 写字
 
@@ -70,7 +66,7 @@ class Gpu:
         threading.Thread(target=self._await_writer, args=(proc, lis), daemon=True).start()
 
     def _await_writer(self, proc, lis) -> None:
-        """等它装好。中途被关掉（要对时间、或者又重开了一个）就算了。"""
+        """等它装好。中途又重开了一个的话，这个就算了。"""
         threading.Thread(target=lambda: (proc.wait(), lis.close()), daemon=True).start()
         try:
             conn = lis.accept()
@@ -97,14 +93,6 @@ class Gpu:
         except ProcessLookupError:
             pass
         proc.wait()
-
-    def stop_writer(self) -> None:
-        with self._talk, self._change:
-            self.ready.clear()
-            if self._proc:
-                self._kill(self._proc)
-            self._proc = self._conn = None
-            self.state = "写字模型让出了显卡"
 
     def write(self, clips: list[np.ndarray], context: str = "") -> list[str]:
         """一次写几段。把词表念了出来的那几段，不带词表重写。"""
@@ -149,38 +137,43 @@ class Gpu:
             return msg["texts"]
         raise RuntimeError(self.state)
 
-    # ---- 声纹和停顿
+    # ---- 主进程里的：声纹、停顿、对时间
 
-    def load_voiceprints(self) -> None:
+    @staticmethod
+    def _cap() -> None:
+        """主进程最多用多少。不设的话，片段长短不一会越攒越多，挤到写字的那边去。"""
         import torch
 
         from . import models as M
 
+        M._cap(torch, S.MAIN_CAP_MB)
+
+    def load_voiceprints(self) -> None:
+        from . import models as M
+
         with self._vp_lock:
             if self._vp is None:
-                torch.cuda.set_per_process_memory_fraction(S.VOICE_CAP_MB * 2**20 / torch.cuda.get_device_properties(0).total_memory, 0)
+                self._cap()
                 self._vp = {n: M.load_embedder(n) for n in M.EMBEDDERS}
 
     def voiceprints(self, clips: list[np.ndarray]) -> np.ndarray:
-        """一批等长的片段一起算，两个模型拼成 384 维。单独算一个要 80 毫秒，一批 16 个平均 7 毫秒。"""
+        """一批等长的片段一起算，两个模型拼成 384 维。算一个和算一批用的时间差不多，所以要凑成批。"""
         import torch
 
         from . import diarize as D
         from . import models as M
 
         self.load_voiceprints()
-        out = []
+        out, n = [], M.batch_of(len(clips[0]))
         with self._vp_lock, torch.inference_mode():
-            for i in range(0, len(clips), 16):
-                f = torch.stack([M.fbank(c) for c in clips[i: i + 16]])
-                out.append(D.combine(*[torch.nn.functional.normalize(m(f).float(), dim=1).cpu().numpy() for m in self._vp.values()]))
+            for i in range(0, len(clips), n):
+                part = clips[i: i + n]
+                full = min(n, 1 << (len(part) - 1).bit_length())  # 不满一批的凑到 2、4、8……个：每种大小第一次算要多花 70 毫秒准备，种类越少越省
+                f = M.fbanks(part + part[:1] * (full - len(part)))
+                out.append(D.combine(*[torch.nn.functional.normalize(m(f).float(), dim=1)[: len(part)].cpu().numpy() for m in self._vp.values()]))
         E = np.concatenate(out)
         E[~np.isfinite(E).all(1)] = 0
         return E
-
-    def embedder(self, name: str):
-        self.load_voiceprints()
-        return self._vp[name], self._vp_lock
 
     def speech(self, wav: np.ndarray) -> list[tuple[float, float]]:
         """哪几段有人在说话（秒）。停顿不到 0.3 秒的算连着。"""
@@ -193,8 +186,6 @@ class Gpu:
         r = get_speech_timestamps(torch.from_numpy(np.ascontiguousarray(wav)), self._vad, sampling_rate=SR, min_silence_duration_ms=300, speech_pad_ms=60)
         return [(x["start"] / SR, x["end"] / SR) for x in r]
 
-    # ---- 对时间
-
     def wait_turn(self, log=None) -> None:
         """转旧录音的在每一小步之前问一声：有会就等到散会。"""
         if self.meeting.is_set():
@@ -203,25 +194,38 @@ class Gpu:
             while self.meeting.is_set():
                 time.sleep(0.5)
 
-    def align(self, wav: np.ndarray, spans: list[tuple[int, int]], texts: list[str]) -> dict:
-        if self.meeting.is_set():
-            raise Interrupted
-        with tempfile.TemporaryDirectory(prefix="nekotoba-") as d:
-            src, dst = os.path.join(d, "in.npz"), os.path.join(d, "out.json")
-            np.savez(src, wav=wav, spans=np.array(spans, dtype=np.int64).reshape(-1, 2), texts=json.dumps(texts, ensure_ascii=False))
-            self.stop_writer()
+    def load_aligner(self) -> None:
+        with self._al_lock:
+            if self._al is None:
+                from .aligner import Aligner
+
+                self._cap()
+                self._al = Aligner()
+
+    def align(self, wav: np.ndarray, spans: list[tuple[int, int]], texts: list[str], log=None) -> dict:
+        """每个词的起止时间。一段一段来，每段之前看一眼有没有会，有就停在原地等。"""
+        self.load_aligner()
+        words, bad = [], []
+        for k, ((a, b), text) in enumerate(zip(spans, texts)):
+            if not text.strip():
+                continue
+            self.wait_turn(log)
+            if log and k % 20 == 0:
+                log(f"对时间 {k}/{len(spans)}")
             try:
-                p = subprocess.Popen([sys.executable, "-m", "nekotoba.aligner", src, dst], start_new_session=True)
-                while p.poll() is None:
-                    if self.meeting.wait(0.2):
-                        self._kill(p)
-                        raise Interrupted
-                if p.returncode != 0:
-                    raise RuntimeError(f"对时间的进程出错退出（{p.returncode}），详情在容器日志里")
-                with open(dst, encoding="utf-8") as f:
-                    return json.load(f)
-            finally:
-                self.start_writer()
+                words += [[round(a / SR + s, 3), round(a / SR + e, 3), w] for s, e, w in self._al(wav[a:b], text)]
+            except Exception as e:  # 一块对不上不拖垮整条
+                bad.append(f"第 {k} 块：{e!r}"[:200])
+        return dict(words=words, bad=bad)
+
+    @staticmethod
+    def peak_mb() -> int:
+        """主进程从上次问到现在，显存最多占到多少。"""
+        import torch
+
+        mb = round(torch.cuda.max_memory_reserved() / 2**20)
+        torch.cuda.reset_peak_memory_stats()
+        return mb
 
 
 GPU = Gpu()

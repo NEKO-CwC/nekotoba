@@ -47,11 +47,14 @@ def run_one(job: dict) -> None:
     us = D.units(toks)
     ivs = D.intervals(us)
     t0 = time.time()
-    E = D.combine(*(M.embed(wav, ivs, name) for name in ("campplus", "eres2netv2")))
-    st["embed_s"] = round(time.time() - t0, 1)
+    E = M.embed(wav, ivs)
+    st.update(embed_s=round(time.time() - t0, 1), main_peak_mb=GPU.peak_mb())
     log("分人")
     path, C = D.fit(us, E, **D.PARAMS)
     res = D.assemble(chunks, words, toks, text, starts, us, path, C)
+    before = [j for j in store.list_jobs(100000) if j["name"] == job["name"] and j["id"] != jid and j["status"] == "done"]
+    if before and (old := store.load_result(before[0])):
+        res = D.keep_numbers(res, old)
     st["total_s"] = round(time.time() - t_all, 1)
     result = dict(
         format="nekotoba.transcript/1",
@@ -59,7 +62,7 @@ def run_one(job: dict) -> None:
         meta=job["meta"],
         duration_s=round(dur, 2),
         transcribed_at=store.now(),
-        models=dict(asr="Qwen3-ASR-1.7B（vLLM，FP8）", aligner="Qwen3-ForcedAligner-0.6B", voiceprint=["campplus", "eres2netv2"]),
+        models=dict(asr="Qwen3-ASR-1.7B（vLLM，FP8）", aligner="Qwen3-ForcedAligner-0.6B（8 位）", voiceprint=["campplus", "eres2netv2"]),
         params=D.PARAMS,
         glossary=dict(terms=len(terms), sha=gsha, source=gsrc),
         chunks=chunks,
@@ -77,6 +80,8 @@ def run_one(job: dict) -> None:
         progress=f"完成，用时 {st['total_s']:.0f} 秒；等着写 WebDAV",
         meta=json.dumps(meta, ensure_ascii=False),
     )
+    for j in before:  # 重转的：旧的那版让位，搜索和认人只看最新的；文件都还在
+        store.update(j["id"], status="replaced")
     _DAV_Q.put(jid)
     if job["meta"].get("meeting"):
         from .live import learn_names
@@ -151,6 +156,8 @@ def next_retry() -> dict | None:
     """该补写的一条：服务半路停了没写的先补，其次是没写成、等待时间已到的；同一类里先转完的先补。"""
     now = dt.datetime.now(dt.timezone.utc)
     due = [j for j in store.list_jobs(100000) if j["status"] == "done" and _due(j["meta"], now)]
+    if store.dav() is None:  # 没配 WebDAV：没写成的也没处写，留着；不然会一刻不停地试，占满一个核（2026-12-22 试验容器里碰到过）
+        due = [j for j in due if j["meta"].get("dav_pending")]
     due.sort(key=lambda j: (not j["meta"].get("dav_pending"), j["finished"] or ""))
     return due[0] if due else None
 
@@ -190,6 +197,10 @@ def loop() -> None:
         return  # 卡不对就不干活；/health 会报出来
     GPU.start_writer()
     GPU.load_voiceprints()
+    try:
+        GPU.load_aligner()
+    except Exception as e:  # 用到时会再装一次；还不行，那条录音会报出来
+        print(f"对时间的模型没装上：{e!r}", flush=True)
     store.requeue_running()
     from . import people
     from .live import LIVE

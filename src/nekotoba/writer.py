@@ -1,9 +1,9 @@
 """写字的进程：Qwen3-ASR（vLLM，权重压到 8 位）一直装在显卡上，主进程把声音送过来，字送回去。
 
-单独一个进程，是为了让显存能真正还回去：对时间的模型要 3.4 GB，和它放不进同一张 6 GB 的卡，
-轮到对时间时整个关掉，用完再开（约 60 秒）。vLLM 的睡眠模式试过：睡着了还占 3.1 GB，不够让（2026-12-22）。
+单独一个进程：vLLM 死了只用重开它，不拖累主进程里的声纹、对时间和正在开的会。重开要一分钟左右。
 
-显存：gpu_memory_utilization 0.58 → 装好 3.6 GB。它写的是整张卡的占比，WSL 里最高只能到 0.83。
+显存：gpu_memory_utilization 0.53 是整张卡的占比，管权重、缓存和它自己估的中途计算；真写起来还会多占约 0.6 GB。
+WSL 里最高只能到 0.83。
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ def main() -> int:
             max_new_tokens=400,
             max_model_len=1536,
             max_num_seqs=4,
-            max_num_batched_tokens=1024,
+            max_num_batched_tokens=768,  # 和 1024 一样快；vLLM 给中途计算预留的少 0.2 GB，占比才能从 0.58 降到 0.53
             limit_mm_per_prompt={"audio": 1},
         )
 

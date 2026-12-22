@@ -36,9 +36,10 @@ def env(tmp_path, monkeypatch):
     chunks = [dict(index=0, start=0.0, end=4.0, text="你好。世界。")]
     words = [[0.0, 1.0, "你好"], [2.0, 3.0, "世界"]]
     monkeypatch.setattr(M, "transcribe", lambda wav, ctx, log: (chunks, words, {}))
-    monkeypatch.setattr(M, "embed", lambda wav, ivs, name: np.tile(np.eye(1, 192), (len(ivs), 1)).astype(np.float32))
+    monkeypatch.setattr(M, "embed", lambda wav, ivs: np.tile(np.eye(1, 384), (len(ivs), 1)).astype(np.float32))
     monkeypatch.setattr(D, "fit", lambda us, E, **k: ([0] * len(us), np.eye(1, 384)))
     monkeypatch.setattr(D, "assemble", lambda *a: dict(segments=[]))
+    monkeypatch.setattr(W.GPU, "peak_mb", lambda: 0)
     while not W._DAV_Q.empty():
         W._DAV_Q.get_nowait()
     return dav, calls
@@ -218,3 +219,17 @@ def test_long_error_keeps_its_cause():
     short = W._short(msg)
     assert len(short) <= 303
     assert short.startswith("连不上 WebDAV") and short.endswith("(Caused by SSLError('EOF'))")
+
+
+def test_without_webdav_old_failures_do_not_spin(env, monkeypatch):
+    """没配 WebDAV、又有以前没写成的：不能一刻不停地拿出来试。"""
+    dav, _ = env
+    failed = _done("2026-12-21_1200_没写成_aaaa0001")
+    _fail_once(failed, monkeypatch, dav)
+    pending = _done("2026-12-21_1300_没来得及写_aaaa0002")
+    while not W._DAV_Q.empty():
+        W._DAV_Q.get_nowait()
+    monkeypatch.setattr(store, "dav", lambda: None)
+    assert _drain() == ["2026-12-21_1300_没来得及写_aaaa0002"]  # 做完一次就没活了
+    assert "dav_pending" not in store.get_job(pending)["meta"]
+    assert store.get_job(failed)["meta"]["dav_error"]  # 以后配上了还能补

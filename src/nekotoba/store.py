@@ -79,8 +79,9 @@ def add_job(name: str, ext: str, data: bytes, meta: dict) -> dict:
 
 
 def get_job(jid: str) -> dict | None:
+    """按任务号或录音名找。按录音名找时先给转好的那版：正在重转、重转没成的，不挡着看原来的。"""
     with _db() as c:
-        r = c.execute("select * from jobs where id=? or name=? order by created desc limit 1", (jid, jid)).fetchone()
+        r = c.execute("select * from jobs where id=? or name=? order by id=? desc, status='done' desc, created desc limit 1", (jid, jid, jid)).fetchone()
     return _row(r) if r else None
 
 

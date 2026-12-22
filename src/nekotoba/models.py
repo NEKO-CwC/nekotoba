@@ -65,7 +65,7 @@ def transcribe(wav: np.ndarray, context: str, log=print) -> tuple[list[dict], li
     """转整条录音：写字（30 秒一块，一次送 8 块），再量每个词的时间。开会时停在原地等。"""
     from qwen_asr.inference.utils import split_audio_into_chunks
 
-    from .gpu import GPU, Interrupted
+    from .gpu import GPU
 
     st: dict = {}
     parts = split_audio_into_chunks(wav=wav, sr=SR, max_chunk_sec=30)
@@ -81,17 +81,10 @@ def transcribe(wav: np.ndarray, context: str, log=print) -> tuple[list[dict], li
 
     t0 = time.time()
     spans = [(int(round(off * SR)), int(round(off * SR)) + len(w)) for w, off in parts]
-    while True:
-        GPU.wait_turn(log)
-        log("对时间")
-        try:
-            r = GPU.align(wav, spans, [c["text"] for c in chunks])
-            break
-        except Interrupted:  # 开会了：让出显卡，散会后重来（字已经写好，不用重写）
-            continue
+    r = GPU.align(wav, spans, [c["text"] for c in chunks], log)
     for x in r["bad"]:
         log(f"对时间失败 {x}")
-    st.update(align_s=round(time.time() - t0, 1), align_peak_mb=r["peak_mb"], align_failed_chunks=len(r["bad"]))
+    st.update(align_s=round(time.time() - t0, 1), align_failed_chunks=len(r["bad"]))
     return chunks, r["words"], st
 
 
@@ -125,40 +118,52 @@ def load_embedder(name: str):
     return model.to("cuda:0").eval()
 
 
-_FBANK = None
+def batch_of(samples: int) -> int:
+    """这么长的片段一批算几个：一批加起来不超过 24 秒的声音，显存才稳。"""
+    return max(1, 24 * SR // max(samples, 1))
 
 
-def fbank(seg: np.ndarray):
-    global _FBANK
+def fbanks(clips: list[np.ndarray]):
+    """一批等长的片段 → (几个, 帧, 80)，和一个一个算的一样。
+
+    接成一长条一次算完，再按片段取帧：每一帧只看自己那 25 毫秒，前后接着谁都不影响；跨在两个片段上的帧不要。"""
     import torch
+    import torchaudio.compliance.kaldi as kaldi
 
-    if _FBANK is None:
-        if S.SPEAKERLAB not in sys.path:
-            sys.path.insert(0, S.SPEAKERLAB)
-        from speakerlab.process.processor import FBank
+    n, hop, win = len(clips[0]), SR // 100, SR // 40
+    pad = -(-n // hop) * hop
+    x = np.zeros((len(clips), pad), dtype=np.float32)
+    x[:, :n] = np.stack(clips)
+    f = kaldi.fbank(torch.from_numpy(x).to("cuda:0").view(1, -1), num_mel_bins=80, sample_frequency=SR, dither=0)
+    m = 1 + (n - win) // hop
+    f = torch.stack([f[k * pad // hop: k * pad // hop + m] for k in range(len(clips))])
+    return f - f.mean(1, keepdim=True)
 
-        _FBANK = FBank(80, sample_rate=SR, mean_nor=True)
-    return _FBANK(torch.from_numpy(np.ascontiguousarray(seg)).to("cuda:0").unsqueeze(0))
 
+def embed(wav: np.ndarray, ivs: list[tuple[float, float]], min_dur: float = 0.30) -> np.ndarray:
+    """整条录音分人用：每个时间窗一个 384 维的声纹；太短或算不出来的给全零。开会时停在原地等。
 
-def embed(wav: np.ndarray, ivs: list[tuple[float, float]], name: str, min_dur: float = 0.30) -> np.ndarray:
-    """整条录音分人用：每个时间窗出一个 192 维单位向量；太短或算不出来的给全零。开会时停在原地等。"""
-    import torch
-
+    一样长的窗凑成批算。一个一个算时显卡大半在等 CPU 发任务，占了转一条录音六成的时间
+    （2026-12-22：21 分钟的录音 91 秒 → 14 秒，向量和分出来的人都和原来一样）。
+    长短不同的不补零凑批：补了向量会变。"""
     from .gpu import GPU
 
-    model, lock = GPU.embedder(name)
-    out = np.zeros((len(ivs), 192), dtype=np.float32)
+    out = np.zeros((len(ivs), 384), dtype=np.float32)
+    same: dict[int, list[tuple[int, int]]] = {}
     for k, (s, e) in enumerate(ivs):
-        GPU.wait_turn()
-        seg = wav[max(0, int(round(s * SR))) : min(len(wav), int(round(e * SR)))]
-        if len(seg) < min_dur * SR:
-            continue
-        try:
-            with lock, torch.inference_mode():
-                v = model(fbank(seg).unsqueeze(0)).squeeze(0).float().cpu().numpy()
-        except Exception:
-            continue
-        if np.all(np.isfinite(v)):
-            out[k] = v / max(float(np.linalg.norm(v)), 1e-12)
+        a, b = max(0, int(round(s * SR))), min(len(wav), int(round(e * SR)))
+        if b - a >= min_dur * SR:  # 声纹按 10 毫秒一帧看，不满一帧的零头本来就不用；去掉零头，能凑到一起的更多
+            same.setdefault((b - a - SR // 40) // (SR // 100) * (SR // 100) + SR // 40, []).append((k, a))
+    for n, group in same.items():
+        for i in range(0, len(group), batch_of(n)):
+            GPU.wait_turn()
+            part = group[i: i + batch_of(n)]
+            try:
+                out[[k for k, _ in part]] = GPU.voiceprints([wav[a: a + n] for _, a in part])
+            except Exception:  # 这一批里有算不出来的：一个一个来，只丢坏的那个
+                for k, a in part:
+                    try:
+                        out[k] = GPU.voiceprints([wav[a: a + n]])[0]
+                    except Exception:
+                        continue
     return out

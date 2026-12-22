@@ -130,9 +130,10 @@ def rebuild() -> dict:
 
 
 def voices() -> list[dict]:
-    """每个人的平均声纹：[{id, name, vec}]，开会认人用。算一次要读所有文字稿，所以按人表的内容存一份。"""
+    """每个人的平均声纹：[{id, name, vec}]，开会认人用。算一次要读所有文字稿，所以存一份；人表变了、哪条录音重转过，就重算。"""
     people = [p for p in _load() if p.get("members")]
-    want = hashlib.sha256(json.dumps([[p["id"], [[m["recording"], m["speaker"]] for m in p["members"]]] for p in people]).encode()).hexdigest()
+    ver = {j["name"]: j["id"] for j in reversed(store.list_jobs(100000)) if j["status"] == "done"}
+    want = hashlib.sha256(json.dumps([[p["id"], [[m["recording"], m["speaker"], ver.get(m["recording"])] for m in p["members"]]] for p in people]).encode()).hexdigest()
     cache = Path(store.DATA) / "people_voices.json"
     vec: dict[str, list[float]] = {}
     if cache.exists():
