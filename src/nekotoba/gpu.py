@@ -35,9 +35,16 @@ def echoes(text: str, context: str, run: int = 3) -> bool:
 
 
 def stopped(text: str) -> bool:
-    """写到一半就停了：有字，结尾却没有句号、问号。模型写完一段总会收尾（2026-12-22：5285 段里 9 段没收住，
-    3 段是丢了一大截，最多的丢了 150 个字；其余是录音正好切在半句上，没少字）。"""
+    """写到一半就停了：有字，结尾却没有句号、问号。模型写完一段总会收尾；声音太糊的地方，它会写着写着就不写了
+    （丢得最多的那段，带不带词表都停在同一处；切成两半就写全了。2026-12-22：5285 段里 9 段没收住，3 段丢了一大截，最多的丢了 150 个字；其余是录音正好切在半句上，没少字）。"""
     return bool(text.strip()) and text.rstrip()[-1] not in "。？！…?!."
+
+
+def halves(clip: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """从中间（三成到七成之间）最安静的 0.1 秒处切成两半。"""
+    a, b, w = int(len(clip) * 0.3), int(len(clip) * 0.7), SR // 10
+    k = a + int(np.argmin(np.convolve(np.abs(clip[a:b]), np.ones(w, np.float32), "valid"))) + w // 2
+    return clip[:k], clip[k:]
 
 
 class Gpu:
@@ -113,17 +120,22 @@ class Gpu:
 
     def write(self, clips: list[np.ndarray], context: str = "", whole: bool = False) -> list[str]:
         """一次写几段。把词表念了出来的那几段，不带词表重写。
-        whole：每段都切在停顿处（整条录音），写到一半就停了的也重写，长出两成以上才换（只多几个字的，是正好切在半句上，带词表的那版更准）。
-        开会时一段话本来就会切在半句上，不看这个。"""
+        whole：每段都切在停顿处（整条录音），写到一半就停了的切成两半重写，长出两成以上才换（只多几个字的，是录音正好切在半句上，
+        原来那版更准）。重写也不带词表：半段又短又糊，带着就容易念词表。开会时一段话本来就会切在半句上，不看这个。"""
         context = context[: S.CONTEXT_CHARS]
         texts = self._write(clips, context)
         echo = [i for i, t in enumerate(texts) if echoes(t, context)]
-        half = [i for i, t in enumerate(texts) if whole and context and i not in echo and stopped(t)]
-        if echo or half:
-            print(f"不带词表重写：{len(echo)} 段把词表念了出来，{len(half)} 段写到一半就停了", flush=True)
-            for i, t in zip(echo + half, self._write([clips[i] for i in echo + half], "")):
-                if i in echo or (len(t) > 1.2 * len(texts[i]) and not stopped(t)):
-                    texts[i] = t
+        if echo:
+            print(f"有 {len(echo)} 段把词表念了出来，不带词表重写", flush=True)
+            for i, t in zip(echo, self._write([clips[i] for i in echo], "")):
+                texts[i] = t
+        half = [i for i, t in enumerate(texts) if whole and stopped(t) and len(clips[i]) > 4 * SR]
+        if half:
+            print(f"有 {len(half)} 段写到一半就停了，切成两半重写", flush=True)
+            t = self._write([p for i in half for p in halves(clips[i])], "")
+            for i, a, b in zip(half, t[::2], t[1::2]):
+                if len(a + b) > 1.2 * len(texts[i]):
+                    texts[i] = a + b
         return texts
 
     def _write(self, clips: list[np.ndarray], context: str) -> list[str]:
