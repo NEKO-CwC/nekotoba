@@ -1,9 +1,16 @@
 """WebDAV（OpenList）客户端：所有路径都相对于 <dav_url>/<dav_root>。
 
-线路：WebDAV 服务器可能同时有 IPv6（直连）和 IPv4（经中转）两个地址。其中一条坏了的时候，
-TCP 照样连得上，TLS 握手却失败，而 requests 不会因此换地址（2026-12-01 实测 IPv4 那条就是这样）。
-所以连不上时依次改走 IPv6、IPv4：把连接绑到那个地址族的通配地址上，另一族的候选地址就会被跳过。
-能用的那条记在 ~/.voicememo/net.json，一天之内先走它。
+线路：WebDAV 服务器有 IPv6（直连）和 IPv4（经中转，握手要 0.7 秒，直连 0.15 秒）两个地址。先走 IPv6，不行再走 IPv4：
+把连接绑到那个地址族的通配地址上，另一族的候选地址就会被跳过。
+
+为什么不交给系统挑：
+- 中转那条上传极慢。2026-12-22 在 Windows 显卡机上实测，同一个服务器，IPv6 传 37 MB 用 4.4 秒（8.6 MB/s），
+  IPv4 每秒只有 51 到 65 KB，几十 MB 的录音写不完就断。
+- 系统常常先挑 IPv4：Docker 容器里的 IPv6 是内网地址（fd00::/8），按 RFC 6724 的默认规则排在 IPv4 后面。
+- 一条坏了的时候 TCP 照样连得上，TLS 握手却失败，requests 不会因此换地址（2026-12-01 实测）。
+
+IPv6 不通、退到 IPv4 时，记在 ~/.voicememo/net.json，一小时之内先走 IPv4，省得每次先等 IPv6 超时；
+只记一小时，因为在中转上多待一天，大文件就一天写不进去。
 """
 
 from __future__ import annotations
@@ -21,11 +28,12 @@ from . import config as C
 from .naming import frames_name, short_id_of
 
 D = "{DAV:}"
-ROUTES = {"auto": None, "ipv6": ("::", 0), "ipv4": ("0.0.0.0", 0)}  # auto：系统默认的顺序
+ROUTES = {"ipv6": ("::", 0), "ipv4": ("0.0.0.0", 0)}  # 按这个顺序试：直连在前
 CONNECT_TIMEOUT = 4  # 握手正常不到 0.5 秒；坏的时候要 10 秒才报错，不等它
 FIRST_ROUTE_TRIES = 3  # 首选线路多试几次：2026-12-01 实测 IPv6 那条也偶尔握手失败（10 次里 2 次）
 RETRY = (requests.exceptions.ConnectionError, requests.exceptions.Timeout)  # 含 SSLError；握手卡住有时报成 ReadTimeout
-ROUTE_TTL = dt.timedelta(days=1)
+ROUTE_TTL = dt.timedelta(hours=1)
+PREFERRED = next(iter(ROUTES))
 
 
 class DavError(RuntimeError):
@@ -63,7 +71,7 @@ def _save_route(host: str, route: str) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
-    if route == "auto":
+    if route == PREFERRED:
         data.pop(host, None)
     else:
         data[host] = {"route": route, "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
@@ -87,10 +95,9 @@ class Dav:
         for name, source in ROUTES.items():
             s = requests.Session()
             s.auth = (user, password)
-            if source:
-                adapter = _Bind(source)
-                s.mount("https://", adapter)
-                s.mount("http://", adapter)
+            adapter = _Bind(source)
+            s.mount("https://", adapter)
+            s.mount("http://", adapter)
             self.sessions[name] = s
         saved = _saved_route(self.host)
         self.order = [saved, *(r for r in ROUTES if r != saved)] if saved else list(ROUTES)
@@ -124,7 +131,7 @@ class Dav:
                     _save_route(self.host, route)
                 break
         else:
-            raise DavError(f"连不上 WebDAV（系统默认、IPv6、IPv4 三条线路都试过）：{last}") from last
+            raise DavError(f"连不上 WebDAV（IPv6、IPv4 两条线路都试过）：{last}") from last
         if r.status_code == 401:
             raise DavError("WebDAV 认证失败：用户名或密码不对。请用户在终端里运行 voicememo storage login 重新设置")
         return r

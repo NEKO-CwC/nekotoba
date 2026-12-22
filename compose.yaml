@@ -34,6 +34,12 @@ services:
       - nekotoba-models:/models
     entrypoint: ["sh", "-c", "cp -a /src/. /models/ && du -sh /models/*"]
 
+# 写 WebDAV 要走 IPv6：IPv4 那条经中转，上传每秒只有几十 KB，几十 MB 的录音写不进去；
+# IPv6 直连 8 MB/s 以上（2026-12-22 实测）。Docker Desktop 默认网络没有 IPv6，这里打开；出去由 Docker Desktop 经宿主机转发。
+networks:
+  default:
+    enable_ipv6: true
+
 volumes:
   nekotoba-data: {}
   nekotoba-models: {}

@@ -59,7 +59,7 @@ Mac（语音备忘录）                 Windows · Docker Desktop（WSL2）    
 - **写字用 vLLM，不用 transformers。** transformers 每写一个字都要从 CPU 发几百个小任务，一个核跑满、显卡只用三成，约 5 倍实时；vLLM 约 54 倍。压到 8 位和不压只差 1% 的字，66 处考题写对的不比原来少。压到 4 位会变 9% 的字，没用。
 - **写字和对时间各是一个进程**，关掉显存才真的还回去。试过不行的：vLLM 的睡眠模式，睡着还占 3.1 GB；对时间放在主进程里，队列空了 3.4 GB 也不还。
 - **开会优先。** 会一开，旧录音停在原地等；正在对时间就打断，把写字的装回来，散会再接着转。
-- 写 WebDAV 在另一个线程，不挡下一条。
+- 写 WebDAV 在另一个线程，不挡下一条。那个线程先写新转完的；没写成的隔 30 分钟再试，之后每次翻倍、最多隔 4 小时，一次补一条，补完回头先看有没有新的。
 - 启动时断言"只看得到一张卡、名字里有 `NEKOTOBA_GPU_MATCH`"，不对就不干活，`/health` 会报出来。
 
 ## 开会
@@ -166,6 +166,7 @@ docker compose logs -f
 
 - WebDAV 密码不要手写进 `.env`：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\set-secret.ps1 NEKOTOBA_DAV_PASSWORD`，提示输入、不显示，写完用这个账户连一次 WebDAV。从 Mac 经 SSH 运行要加 `ssh -t`。
 - **Docker Desktop 本身的启动、重启、停止只能在 Windows 桌面上做**，不要经 SSH 运行 `docker desktop start/restart` 或直接启动它的 exe：那样它会跑在 SSH 的后台会话里，取不到 Windows 凭据，后台服务崩掉，弹一个谁也看不见的报错框（选项之一是"恢复出厂设置"，会清掉镜像和模型卷）。2026-12-21 踩过。
+- 容器要有 IPv6 才走得了直连（见[网络](#网络)）：`compose.yaml` 给默认网络开了 `enable_ipv6`，出去由 Docker Desktop 经宿主机转发，宿主机要有 IPv6。改了网络设置要先 `scripts\dc.ps1 down` 再 `up -d`，网络才会重建；数据卷不受影响。
 - 从 Mac 经 SSH 操作 compose，用 `scripts\dc.ps1` 代替 `docker compose`（参数一样，如 `scripts\dc.ps1 up -d`）。直接用 `docker compose` 会报 "A specified logon session does not exist"：docker 会去 Windows 凭据管理器取登录信息，SSH 会话里取不到。
 
 ## 开发
@@ -284,7 +285,11 @@ voicememo archive --file ~/Downloads/屏幕录像.mp4 --title 周会 --time '202
 
 ### 网络
 
-WebDAV 服务器可能同时有 IPv6（直连）和 IPv4（经中转）两个地址。其中一条坏了时 TCP 照样能连上、TLS 握手却会失败，所以连不上时会依次改走 IPv6、IPv4，并把能用的那条记在 `~/.voicememo/net.json`，一天之内先走它。
+WebDAV 服务器有 IPv6（直连）和 IPv4（经中转，握手要 0.7 秒，直连 0.15 秒）两个地址。先走 IPv6，不通再走 IPv4；退到 IPv4 时记在 `~/.voicememo/net.json`，一小时之内先走它。
+
+- 不交给系统挑，因为中转那条上传极慢：2026-12-22 在 Windows 显卡机上实测，IPv6 传 37 MB 用 4.4 秒，IPv4 每秒只有 51 到 65 KB，几十 MB 的录音写不完就断。系统又常常先挑 IPv4（容器里的 IPv6 是内网地址，按默认规则排在 IPv4 后面）。
+- 只记一小时：在中转上多待一天，大文件就一天写不进去。
+- 一条坏了时 TCP 照样能连上、TLS 握手却会失败（2026-12-01 实测），requests 不会因此换地址，所以由这里换。
 
 ### 本机文件
 
