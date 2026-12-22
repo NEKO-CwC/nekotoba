@@ -71,7 +71,7 @@ def test_sounds_beyond_the_count_are_not_people(service):
     assert [(q["speaker"], q["person"], q["maybe"], q["at"]) for q in x["ask"]] == [("S2", "P2", "乙", 28.8)]  # 就剩一个声音、一个名字
     assert [round(q["seconds"]) for q in x["others"]] == [11] and x["others"][0]["at"] == pytest.approx(52.8) and x["others"][0]["text"].startswith("你好世界今天")
     said = R.tell(x, lambda t: f"{t:.0f}秒")
-    assert re.search(r"他说有 2 个人（甲、乙），听出 2 个人的声音\n认出：S1=甲\n要问：S2（P2）说了 18秒，29秒“你好世界今天.*”，像是乙，要他点头\n没对上声音的名字：乙\n没算人的声音：11 秒，53秒“", said)
+    assert re.search(r"他说有 2 个人（甲、乙），听出 2 个人的声音\n认出：S1=甲\n要问：S2（P2）说了 18秒，29秒“你好世界今天.*”，名单里只剩乙没对上，要他点头\n没对上声音的名字：乙\n没算人的声音：11 秒，53秒“", said)
 
 
 def test_the_count_can_come_later_and_be_corrected(service):

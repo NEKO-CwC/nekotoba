@@ -123,8 +123,8 @@ def roll(r: dict) -> dict:
                    [p for p in P.voices() if p["name"] in left], left) if left and unknown else {}
     ask = [dict(speaker=s["id"], person=mine[s["id"]]["id"] if s["id"] in mine else None, seconds=s["seconds"], **quote(r, s["id"]),
                 **({"maybe": like[s["id"]][0]["name"]} if s["id"] in like else {})) for s in unknown]
-    if len(ask) == 1 and len(left) == 1:  # 就剩一个声音、一个名字
-        ask[0]["maybe"] = left[0]
+    if len(ask) == 1 and len(left) == 1 and "maybe" not in ask[0]:  # 就剩一个声音、一个名字：排除出来的，不是声音像
+        ask[0].update(maybe=left[0], by="only one left")
     others = [{k: x[k] for k in ("seconds", "at", "text")} for x in r.get("aside", []) if x["into"] == OTHER]
     return dict(count=told.get("count"), told=told.get("people", []), voices=len(r["speakers"]), heard=heard, ask=ask, not_heard=left, others=others)
 
@@ -137,7 +137,7 @@ def tell(x: dict, clock) -> str:
         out.append("认出：" + "、".join(f"{s}={n}" for s, n in x["heard"].items()))
     for q in x["ask"]:
         out.append(f"要问：{q['speaker']}" + (f"（{q['person']}）" if q["person"] else "") + f"说了 {clock(q['seconds'])}，{said(q)}"
-                   + (f"，像是{q['maybe']}，要他点头" if q.get("maybe") else ""))
+                   + ("" if not q.get("maybe") else f"，名单里只剩{q['maybe']}没对上，要他点头" if q.get("by") else f"，声音像{q['maybe']}，要他点头"))
     if x["not_heard"]:
         out.append(f"没对上声音的名字：{'、'.join(x['not_heard'])}")
     for q in x["others"]:

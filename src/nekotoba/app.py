@@ -288,7 +288,7 @@ async def attendees(
 ) -> dict:
     """Who was at a recorded meeting. With people/count (only what the user said, never your guess): re-labels the transcript at once,
     no re-transcription; voices beyond the count become S0 (not a person), words kept. Without them: just reads.
-    Returns who was recognised (heard), whom to ask the user about (ask: time, quote, maybe who), names with no voice yet, and sounds not counted."""
+    Returns who was recognised (heard), whom to ask the user about (ask: time, quote, maybe who; by "only one left" means by elimination, not by voice), names with no voice yet, and sounds not counted."""
     j = store.get_job(name)
     if not j or j["status"] != "done":
         return dict(error="没有这条，或者还没转完")
