@@ -34,6 +34,12 @@ def echoes(text: str, context: str, run: int = 3) -> bool:
     return any("".join("、".join(terms[i: i + run]).split()) in flat for i in range(len(terms) - run + 1))
 
 
+def stopped(text: str) -> bool:
+    """写到一半就停了：有字，结尾却没有句号、问号。模型写完一段总会收尾（2026-12-22：5285 段里 9 段没收住，
+    3 段是丢了一大截，最多的丢了 150 个字；其余是录音正好切在半句上，没少字）。"""
+    return bool(text.strip()) and text.rstrip()[-1] not in "。？！…?!."
+
+
 class Gpu:
     def __init__(self):
         self.meeting = threading.Event()  # 有会在开（或正要开）
@@ -105,15 +111,19 @@ class Gpu:
             pass
         proc.wait()
 
-    def write(self, clips: list[np.ndarray], context: str = "") -> list[str]:
-        """一次写几段。把词表念了出来的那几段，不带词表重写。"""
+    def write(self, clips: list[np.ndarray], context: str = "", whole: bool = False) -> list[str]:
+        """一次写几段。把词表念了出来的那几段，不带词表重写。
+        whole：每段都切在停顿处（整条录音），写到一半就停了的也重写，长出两成以上才换（只多几个字的，是正好切在半句上，带词表的那版更准）。
+        开会时一段话本来就会切在半句上，不看这个。"""
         context = context[: S.CONTEXT_CHARS]
         texts = self._write(clips, context)
-        bad = [i for i, t in enumerate(texts) if echoes(t, context)]
-        if bad:
-            print(f"有 {len(bad)} 段把词表念了出来，不带词表重写", flush=True)
-            for i, t in zip(bad, self._write([clips[i] for i in bad], "")):
-                texts[i] = t
+        echo = [i for i, t in enumerate(texts) if echoes(t, context)]
+        half = [i for i, t in enumerate(texts) if whole and context and i not in echo and stopped(t)]
+        if echo or half:
+            print(f"不带词表重写：{len(echo)} 段把词表念了出来，{len(half)} 段写到一半就停了", flush=True)
+            for i, t in zip(echo + half, self._write([clips[i] for i in echo + half], "")):
+                if i in echo or (len(t) > 1.2 * len(texts[i]) and not stopped(t)):
+                    texts[i] = t
         return texts
 
     def _write(self, clips: list[np.ndarray], context: str) -> list[str]:

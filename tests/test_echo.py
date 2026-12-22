@@ -1,11 +1,11 @@
-"""模型把词表念出来的时候：那一段不带词表重写，别的段不动。"""
+"""模型把词表念出来、写到一半就停的时候：那一段不带词表重写，别的段不动。"""
 
 import numpy as np
 import pytest
 
 pytest.importorskip("starlette")
 
-from nekotoba.gpu import Gpu, echoes  # noqa: E402
+from nekotoba.gpu import Gpu, echoes, stopped  # noqa: E402
 
 WORDS = "张三、李四、王五、某某 平台、甲网、乙云"
 
@@ -44,6 +44,18 @@ def test_nothing_is_written_twice_when_there_is_no_echo():
     g.write([np.zeros(4, dtype=np.float32)], WORDS)
     assert g._conn.calls == [(1, WORDS)]
     assert g.write([], WORDS) == []
+
+
+def test_a_clip_that_stops_halfway_is_written_again():
+    said = {0: ("都说完了。", "用不上"), 1: ("他说那个，你", "他说那个，你先别急，明天再去。"), 2: ("好的，我", "好的，我"), 3: ("嗯，那", "嗯。"), 4: ("", "嗯。"),
+            5: ("一个是后台录入，一个是李四上传，就这两个。如果", "一个是后台录入，一个是里四上传，就这两个。如果。")}
+    g = gpu(set())
+    g._conn.send = lambda m: (g._conn.calls.append((len(m[0]), m[1])), setattr(g._conn, "reply", [said[int(c[0])][not m[1]] for c in m[0]]))
+    clips = [np.full(4, i, dtype=np.float32) for i in said]
+    assert g.write(clips, WORDS, whole=True) == ["都说完了。", "他说那个，你先别急，明天再去。", "好的，我", "嗯，那", "", said[5][0]]  # 明显更全、收住了的才换
+    assert g._conn.calls == [(6, WORDS), (4, "")]
+    assert g.write(clips, WORDS)[1] == "他说那个，你" and len(g._conn.calls) == 3  # 开会：不看，不多花时间
+    assert not stopped("真的吗？") and not stopped("好。 ") and stopped("或者是说，或者是")
 
 
 def test_long_word_list_is_cut_before_the_check(monkeypatch):

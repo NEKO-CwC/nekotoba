@@ -74,7 +74,7 @@ def transcribe(wav: np.ndarray, context: str, log=print) -> tuple[list[dict], li
     for i in range(0, len(parts), 8):
         GPU.wait_turn(log)
         group = parts[i: i + 8]
-        for (w, off), text in zip(group, GPU.write([w for w, _ in group], context)):
+        for (w, off), text in zip(group, GPU.write([w for w, _ in group], context, whole=True)):
             chunks.append(dict(index=len(chunks), start=round(off, 3), end=round(off + len(w) / SR, 3), text=text))
         log(f"写字 {len(chunks)}/{len(parts)}")
     st["asr_s"] = round(time.time() - t0, 1)
