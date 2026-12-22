@@ -255,7 +255,7 @@ async def glossary(
     term: str | None = None,
     note: str | None = None,
     heard: Annotated[list[str] | None, Field(description="with add: wrong spellings this term keeps being written as, when they do NOT sound the same (same sound is handled already)")] = None,
-    keep: Annotated[list[str] | None, Field(description="with add: same-sounding spellings to leave alone, e.g. another person's name")] = None,
+    keep: Annotated[list[str] | None, Field(description="with add: spellings to leave alone: another person's name that sounds the same, or a longer phrase that merely contains a `heard` spelling")] = None,
     preview: Annotated[bool, Field(description="with apply: only report what would change")] = False,
 ) -> dict:
     """The glossary (names, organisations, products, jargon), in WebDAV nekotoba/glossary.yaml. It is a hint while writing, and a rule

@@ -9,7 +9,7 @@ pytest.importorskip("pypinyin")
 from nekotoba.spelling import Speller, respell  # noqa: E402
 
 ITEMS = [
-    dict(term="李治聪"), dict(term="孙佳豪", keep=["孙家豪"]), dict(term="灾备"), dict(term="圆梦阁", heard=["原木格"]),
+    dict(term="李治聪"), dict(term="孙佳豪", keep=["孙家豪"]), dict(term="灾备"), dict(term="圆梦阁", heard=["原木格"], keep=["原木格外"]),
     dict(term="BobOS", heard=["八波OS", "鲍勃 OS"]), dict(term="PIKX"), dict(term="Claude"), dict(term="Claude Code", heard=["Cloud Code"]),
 ]
 
@@ -18,7 +18,7 @@ ITEMS = [
     ("我跟李志聪说过，李治聪也知道。", "我跟李治聪说过，李治聪也知道。"),  # 同音；本来对的不动
     ("他在北京，消息在被人传。", "他在北京，消息在被人传。"),  # 两个字的不按读音改
     ("孙家豪是另一个人，孙嘉豪才是。", "孙家豪是另一个人，孙佳豪才是。"),  # keep 的不动
-    ("缘梦格和原木格都是它", "圆梦阁和圆梦阁都是它"),  # 同音的；读音不一样、记过的
+    ("缘梦格和原木格都是它，原木格外好看", "圆梦阁和圆梦阁都是它，原木格外好看"),  # 同音的；读音不一样、记过的；只是碰巧含着的不动
     ("装在八波 O S 上，还有鲍勃OS、八波OSX", "装在BobOS 上，还有BobOS、八波OSX"),  # 空格不管；字母是更长的词的一截，不动
     ("一个 P I K X，两个pikx", "一个 PIKX，两个PIKX"),
     ("打开 test.bobos.io，看 bobos.", "打开 test.bobos.io，看 BobOS."),  # 网址里的不动

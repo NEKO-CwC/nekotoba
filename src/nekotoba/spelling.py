@@ -6,7 +6,7 @@
 - 读音一样、字不一样的，改成词表里的写法。只管三个字以上的：两个字的撞音太多（"在北""在被"都和"灾备"同音）。
 - 带字母的词，字母一样、只是多了空格或大小写不同的，也改。
 - 读音不一样、但总被听成那样的，记在词条的 heard 里，见到就改。
-- 词条的 keep 是不许动的写法：另有其人，或者还没问清。词表里自己就有的词也不动。
+- 词条的 keep 是不许动的写法：另有其人、还没问清，或者只是碰巧含着错的那几个字（"原木格外好"）。词表里自己就有的词也不动。
 """
 
 from __future__ import annotations
@@ -37,10 +37,6 @@ def _sounds(c: str) -> frozenset[str]:
     return frozenset(pinyin(c, style=Style.NORMAL, heteronym=True)[0])
 
 
-def _squash(s: str) -> str:
-    return "".join(s.split()).lower()
-
-
 def _loose(s: str) -> re.Pattern:
     """同样的字：中间有没有空格、大小写怎样都算。字母不能是一个更长的词或网址的一截。"""
     s = "".join(s.split())
@@ -54,7 +50,7 @@ class Speller:
         """items：词表的词条；names：只在这一条录音里算数的名字（他说的参会人）。"""
         terms = list(dict.fromkeys(t for t in [x["term"].strip() for x in items] + [n.strip() for n in names] if t))
         self.terms = set(terms)
-        self.keep = {_squash(k) for x in items for k in x.get("keep") or []}
+        self.keep = [_loose(k) for x in items for k in x.get("keep") or [] if k.strip()]
         self.loose = [(_loose(h), x["term"].strip()) for x in items for h in x.get("heard") or [] if h.strip()]
         self.loose += [(_loose(t), t) for t in terms if re.search("[A-Za-z]", t)]
         self.by_sound: dict[str, list[tuple[list[frozenset[str]], str]]] = {}
@@ -72,9 +68,11 @@ class Speller:
             for sets, t in self.by_sound.get(s, ()) if s else ():
                 if i + len(t) <= len(snd) and all(snd[i + k] in sets[k] for k in range(1, len(t))):
                     hits.append((i, i + len(t), t))
-        hits = [h for h in hits if text[h[0]: h[1]] not in self.terms and _squash(text[h[0]: h[1]]) not in self.keep]
+        hits = [h for h in hits if text[h[0]: h[1]] not in self.terms]
         if not hits:
             return []
+        keep = [m.span() for p in self.keep for m in p.finditer(text)]
+        hits = [h for h in hits if not any(x < h[1] and y > h[0] for x, y in keep)]
         right = [(m.start(), m.end()) for t in self.terms for m in re.finditer(re.escape(t), text)]  # 已经写对的，不许拆开
         out: list[tuple[int, int, str]] = []
         for a, b, t in sorted(hits, key=lambda h: (h[0], h[0] - h[1])):
