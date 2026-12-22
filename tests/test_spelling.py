@@ -64,3 +64,13 @@ def test_words_that_hold_more_than_the_name():
              words=[[0.0, 0.5, "找李志"], [0.5, 0.9, "聪吧"], [1.0, 1.4, "在八波"], [1.4, 1.5, "O"], [1.5, 1.8, "S上看"]])
     respell(r, Speller(ITEMS))
     assert r["words"] == [[0.0, 0.5, "找李治"], [0.5, 0.9, "聪吧"], [1.0, 1.8, "在BobOS上看"]]
+
+
+def test_two_wrong_words_close_together_stay_two_words():
+    """改完变长的，不能把紧跟着的下一处也吞进来。"""
+    sp = Speller([dict(term="BobOS", heard=["八OS"]), dict(term="李治聪")])
+    words = [[0, 1, "八O", "S1"], [1, 2, "S好", "S1"], [2, 3, "八OS", "S2"], [3, 4, "和八OS，李志聪和八OS呢", "S1"], [4, 5, "嗯", "S2"]]
+    r = dict(chunks=[dict(text="八OS好八OS和八OS，李志聪和八OS呢嗯。")], words=words, segments=[])
+    n = respell(r, sp)
+    assert [w[1:] for w in r["words"]] == [[2, "BobOS好", "S1"], [3, "BobOS", "S2"], [4, "和BobOS，李治聪和BobOS呢", "S1"], [5, "嗯", "S2"]]
+    assert "".join(w[2] for w in r["words"]) + "。" == r["chunks"][0]["text"] and sum(n.values()) == 5

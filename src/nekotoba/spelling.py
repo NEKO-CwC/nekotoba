@@ -103,27 +103,28 @@ def respell(result: dict, speller: Speller) -> Counter:
         spans += [(at + a, at + b, t) for a, b, t in speller.find(c["text"])]
         at += len(c["text"]) + 1
     starts = tokenize(chunks, [w[:3] for w in words])[2] if spans else []
+    ends = [None if q is None else q + len(w[2]) for q, w in zip(starts, words)]
     gone: set[int] = set()
-    for a, b, t in spans:
-        on = [(i, q, q + len(words[i][2])) for i, q in enumerate(starts) if q is not None and q < b and q + len(words[i][2]) > a]
+    for a, b, t in reversed(spans):  # 从后往前改：前面的词在原文里的位置还没动，字数变了也不会错位
+        on = [i for i, (q, e) in enumerate(zip(starts, ends)) if q is not None and q < b and e > a]
         if not on:
             continue
-        (i0, q0, _), (i1, q1, e1) = on[0], on[-1]
-        if b - a == len(t) == sum(min(e, b) - max(q, a) for _, q, e in on):  # 字数一样、中间没有空格：一个字换一个字，各自的时间照旧
-            for i, q, e in on:
-                w = words[i][2]
-                words[i][2] = w[: max(0, a - q)] + t[max(q, a) - a: min(e, b) - a] + w[len(w) - max(0, e - b):]
+        i0, i1 = on[0], on[-1]
+        rest = words[i1][2][b - starts[i1]:] if ends[i1] > b else ""
+        if b - a == len(t) == sum(min(ends[i], b) - max(starts[i], a) for i in on):  # 字数一样、中间没有空格：一个字换一个字，各自的时间照旧
+            for i in on:
+                q, e = starts[i], ends[i]
+                words[i][2] = words[i][2][: max(0, a - q)] + t[max(q, a) - a: min(e, b) - a] + (rest if i == i1 else "")
         else:  # 字数变了：碰到的几个词并成一个，从头一个的起点到最后一个的终点；同一个词里别的字留着
-            words[i0] = [words[i0][0], words[i1][1], words[i0][2][: max(0, a - q0)] + t + words[i1][2][len(words[i1][2]) - max(0, e1 - b):], *words[i0][3:]]
-            gone.update(i for i, _, _ in on[1:])
-            starts[i0] = min(q0, a)
+            words[i0] = [words[i0][0], words[i1][1], words[i0][2][: max(0, a - starts[i0])] + t + rest, *words[i0][3:]]
+            gone.update(on[1:])
     if gone:
         result["words"] = [w for i, w in enumerate(words) if i not in gone]
         less = [0]  # 第 i 个词前面少了几个
         for i in range(len(words)):
             less.append(less[-1] + (i in gone))
-        for x in result.get("aside", []):  # 没算人的声音记着自己是第几个到第几个词（roster.py）
-            x["words"] = [[a - less[a], b - less[b + 1]] for a, b in x["words"] if a - less[a] <= b - less[b + 1]]
+        for x in [*result.get("aside", []), *result.get("found", [])]:  # 没算人的、后来找到的声音，记着自己是第几个到第几个词（roster.py）
+            x["words"] = [[a - less[a], b - less[b + 1], *was] for a, b, *was in x["words"] if a - less[a] <= b - less[b + 1]]
     for c in chunks:
         c["text"], k = speller(c["text"])
         n += k
