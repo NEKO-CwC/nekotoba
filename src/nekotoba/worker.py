@@ -26,6 +26,7 @@ _DAV_Q: queue.Queue[str] = queue.Queue()
 RETRY_FIRST = 30 * 60  # 没写成的，至少隔 30 分钟再试
 RETRY_MAX = 4 * 3600  # 之后每次翻倍，最多隔 4 小时
 IDLE_WAIT = 30  # 没有新的时，隔多久看一次有没有该补写的
+VOICEPRINT = ["campplus", "eres2netv2"]  # 声纹是哪几个模型拼的；换了模型，旧的声纹就不能沿用了
 
 
 def run_one(job: dict) -> None:
@@ -50,11 +51,11 @@ def run_one(job: dict) -> None:
     E = M.embed(wav, ivs)
     st.update(embed_s=round(time.time() - t0, 1), main_peak_mb=GPU.peak_mb())
     log("分人")
-    path, C = D.fit(us, E, **D.PARAMS)
-    res = D.assemble(chunks, words, toks, text, starts, us, path, C)
     before = [j for j in store.list_jobs(100000) if j["name"] == job["name"] and j["id"] != jid and j["status"] == "done"]
-    if before and (old := store.load_result(before[0])):
-        res = D.keep_numbers(res, old)
+    old = store.load_result(before[0]) if before else None
+    voices = old["voiceprints"] if old and (old.get("models") or {}).get("voiceprint") == VOICEPRINT else {}
+    path, C, ids = D.refit(us, E, voices) if voices else (*D.fit(us, E, **D.PARAMS), None)
+    res = D.assemble(chunks, words, toks, text, starts, us, path, C, ids)
     st["total_s"] = round(time.time() - t_all, 1)
     result = dict(
         format="nekotoba.transcript/1",
@@ -62,7 +63,7 @@ def run_one(job: dict) -> None:
         meta=job["meta"],
         duration_s=round(dur, 2),
         transcribed_at=store.now(),
-        models=dict(asr="Qwen3-ASR-1.7B（vLLM，FP8）", aligner="Qwen3-ForcedAligner-0.6B（8 位）", voiceprint=["campplus", "eres2netv2"]),
+        models=dict(asr="Qwen3-ASR-1.7B（vLLM，FP8）", aligner="Qwen3-ForcedAligner-0.6B（8 位）", voiceprint=VOICEPRINT),
         params=D.PARAMS,
         glossary=dict(terms=len(terms), sha=gsha, source=gsrc),
         chunks=chunks,

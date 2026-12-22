@@ -211,8 +211,30 @@ def fit(us: list[dict], E: np.ndarray, merge, split, split_min, min_spk, beta, c
     return _viterbi(us, E, C, beta, c_run, c_gap), C
 
 
-def assemble(chunks, words, toks, text, starts, us, path, C) -> dict:
-    """拼成结果：说话人按说话总时长编号 S1、S2…；段落文字取原文（保留标点和英文空格）。"""
+def refit(us: list[dict], E: np.ndarray, voices: dict[str, list[float]]):
+    """重转用的：人和声纹都沿用上一版（voices：号 → 平均声纹），只看每小段是他们中的谁。返回 每小段的人号、声纹、号。
+
+    同一条录音里有几个人不会变，变的只是字。交给 fit 从头分，它每次都会重新判断"这个号里是不是有两个人"，
+    刚好卡在线上的就会翻（2026-12-22：36 分钟那条重转后，一个人被拆成了两个号，一分多钟的话没了名字）。
+    声纹原样留着，人表也就不会因为重转而变。
+
+    例外：上一版漏了话，漏的正好是另一个人的。和谁都不像（不到 0.42）、彼此像、又说够 12 秒的，另给一个新号。"""
+    C, ids = l2(np.asarray(list(voices.values()), dtype=np.float64)), list(voices)
+    if not us:
+        return np.zeros(0, int), C, ids
+    d = np.array([u["t1"] - u["t0"] for u in us])
+    far = (np.linalg.norm(E, axis=1) > 0.5) & (d >= 0.8) & ((E @ C.T).max(1) < 0.42)
+    if d[far].sum() >= PARAMS["split_min"]:
+        c = _trimmed(E[far], d[far])
+        if np.average(E[far] @ c, weights=d[far]) >= 0.55:
+            C = np.vstack([C, c])
+            ids.append(f"S{1 + max(int(i[1:]) for i in ids)}")
+    return _viterbi(us, E, C, *(PARAMS[k] for k in ("beta", "c_run", "c_gap"))), C, ids
+
+
+def assemble(chunks, words, toks, text, starts, us, path, C, ids: list[str] | None = None) -> dict:
+    """拼成结果：说话人按说话总时长编号 S1、S2…（重转的给 ids，沿用原来的号，
+    这次没说话的人也留着他的声纹，下次再转还认得）；段落文字取原文（保留标点和英文空格）。"""
     spk_of_tok = np.zeros(len(toks), int)
     for u, p in zip(us, path):
         spk_of_tok[u["a"] : u["b"] + 1] = p
@@ -228,7 +250,7 @@ def assemble(chunks, words, toks, text, starts, us, path, C) -> dict:
     for (a, b, _), s in zip(words, raw_spk):
         secs[s] = secs.get(s, 0.0) + max(0.0, b - a)
     order = sorted(secs, key=lambda s: -secs[s])
-    name = {s: f"S{k + 1}" for k, s in enumerate(order)}
+    name = {s: ids[s] if ids else f"S{k + 1}" for k, s in enumerate(order)}
     pos, last = [], 0
     for q in starts:
         last = q if q is not None else last
@@ -248,44 +270,12 @@ def assemble(chunks, words, toks, text, starts, us, path, C) -> dict:
         sg["i"] = k + 1
         sg["start"], sg["end"] = round(sg["start"], 2), round(sg["end"], 2)
         del sg["_w0"], sg["_w1"]
-    voice = {name[s]: [round(float(x), 4) for x in C[s]] for s in order if s < len(C)}
+    if ids:
+        name = dict(enumerate(ids))
+    voice = {name[s]: [round(float(x), 4) for x in C[s]] for s in (name if ids else order) if s < len(C)}
     return dict(
         speakers=[dict(id=name[s], seconds=round(secs[s], 1)) for s in order],
         segments=[{k: sg[k] for k in ("i", "speaker", "start", "end", "text")} for sg in segs],
         words=[[round(a, 3), round(b, 3), w, name[s]] for (a, b, w), s in zip(words, raw_spk)],
         voiceprints=voice,
-    )
-
-
-def keep_numbers(new: dict, old: dict) -> dict:
-    """同一条录音重转以后，沿用上一版的编号。
-
-    S1、S2 是按说话总时长排的，重转以后时长差一点，两个人就可能对调，人表里记的"这条录音的 S2 是谁"
-    会安到别人头上。这里看同一时刻是谁在说话，把号对回去；这次多出来的人用没用过的号。"""
-    from scipy.optimize import linear_sum_assignment
-
-    n = int(max([s["end"] for r in (old, new) for s in r.get("segments", [])] + [0.0]) * 10) + 2
-
-    def paint(r):  # 每 0.1 秒是谁在说
-        ids = [s["id"] for s in r.get("speakers", [])]
-        v = np.full(n, -1)
-        for s in r.get("segments", []):
-            if s["speaker"] in ids:
-                v[int(s["start"] * 10): int(s["end"] * 10) + 1] = ids.index(s["speaker"])
-        return ids, v
-
-    (was, a), (now, b) = paint(old), paint(new)
-    if not was or not now:
-        return new
-    both = np.zeros((len(was), len(now)))
-    np.add.at(both, (a[(a >= 0) & (b >= 0)], b[(a >= 0) & (b >= 0)]), 1)
-    to = {now[j]: was[i] for i, j in zip(*linear_sum_assignment(-both)) if both[i, j] > 0.5 * min((a == i).sum(), (b == j).sum())}
-    free = (f"S{k}" for k in range(1, 10**6) if f"S{k}" not in was)
-    to.update({x: next(free) for x in now if x not in to})
-    return dict(
-        new,
-        speakers=[dict(s, id=to[s["id"]]) for s in new["speakers"]],
-        segments=[dict(s, speaker=to[s["speaker"]]) for s in new["segments"]],
-        words=[[*w[:3], to[w[3]]] for w in new["words"]],
-        voiceprints={to[k]: v for k, v in new["voiceprints"].items()},
     )

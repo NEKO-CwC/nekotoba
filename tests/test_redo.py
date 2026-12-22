@@ -1,4 +1,4 @@
-"""重转一条录音：编号跟着声音走，旧的那版让位；声纹按批算和一个一个算对得上。都是编的人和假的显卡。"""
+"""重转一条录音：人还是那几个人，旧的那版让位；声纹按批算。都是编的声音和假的显卡。"""
 
 import json
 
@@ -16,39 +16,41 @@ from nekotoba import store  # noqa: E402
 from nekotoba import worker as W  # noqa: E402
 
 
-def version(*turns):
-    """turns: (号, 起, 止)。每个号的声纹是 [号]，看得出跟没跟着走。"""
-    ids = sorted({t[0] for t in turns})
-    return dict(
-        name="r",
-        speakers=[dict(id=i, seconds=sum(b - a for s, a, b in turns if s == i)) for i in ids],
-        segments=[dict(speaker=s, start=a, end=b, text="x") for s, a, b in turns],
-        words=[[a, b, "x", s] for s, a, b in turns],
-        voiceprints={i: [i] for i in ids},
-    )
+def voice(seed):
+    v = np.random.default_rng(seed).normal(size=384)
+    return v / np.linalg.norm(v)
 
 
-OLD = version(("S1", 0, 60), ("S2", 60, 115), ("S3", 115, 130))
+A, B = voice(1), voice(2)
 
 
-def test_swapped_numbers_go_back():
-    new = D.keep_numbers(version(("S2", 0, 57), ("S1", 57, 115), ("S3", 115, 130)), OLD)
-    assert [s["speaker"] for s in new["segments"]] == ["S1", "S2", "S3"]
-    assert [w[3] for w in new["words"]] == ["S1", "S2", "S3"]
-    assert new["voiceprints"] == {"S1": ["S2"], "S2": ["S1"], "S3": ["S3"]}  # 声纹跟着人走
-    assert {s["id"]: s["seconds"] for s in new["speakers"]} == {"S1": 57, "S2": 58, "S3": 15}
+def talk(*turns, seed=0):
+    """turns: (声音, 几句)。每句 1.8 秒，隔 0.6 秒 → 字、词、按时间查声纹的函数。"""
+    rng, words, who = np.random.default_rng(seed), [], []
+    for v, n in turns:
+        for _ in range(n):
+            words.append([round(len(words) * 2.4, 3), round(len(words) * 2.4 + 1.8, 3), "你好世界今天"])
+            who.append(v)
+    text = "".join(w[2] + "。" for w in words)
+    embed = lambda wav, ivs: D.l2(np.array([who[int((s + e) / 2 / 2.4)] + rng.normal(scale=0.02, size=384) for s, e in ivs]))  # noqa: E731
+    return [dict(index=0, start=0.0, end=len(words) * 2.4, text=text)], words, embed
 
 
-def test_new_voice_never_takes_a_known_number():
-    # S2 这次没认出来，多了一个以前没有的人：不能把 S2 这个号给他
-    new = D.keep_numbers(version(("S1", 0, 115), ("S2", 140, 170)), OLD)
-    assert [s["speaker"] for s in new["segments"]] == ["S1", "S4"]
+def units(*turns):
+    chunks, words, embed = talk(*turns)
+    us = D.units(D.tokenize(chunks, words)[0])
+    return us, embed(None, D.intervals(us))
 
 
-def test_same_numbers_stay():
-    assert D.keep_numbers(OLD, OLD) == OLD
-    empty = dict(OLD, speakers=[], segments=[], words=[], voiceprints={})
-    assert D.keep_numbers(OLD, empty) == OLD and D.keep_numbers(empty, OLD) == empty
+def test_redo_does_not_count_people_again():
+    """两个声音像到说不准是一个人还是两个人：从头分是两个，重转听上一版的。"""
+    b = 0.72 * A + (1 - 0.72**2) ** 0.5 * D.l2(B - (B @ A) * A)  # 和 A 的相似度 0.72
+    us, E = units((A, 15), (b, 15), (A, 15), (b, 15))
+    assert len(set(D.fit(us, E, **D.PARAMS)[0])) == 2
+    path, C, ids = D.refit(us, E, {"S1": D.l2(A + b)})
+    assert set(path) == {0} and ids == ["S1"] and np.allclose(C[0], D.l2(A + b))
+    assert list(D.refit(us, E, {"S1": A, "S2": b})[0][[0, 20, 40, 50]]) == [0, 1, 0, 1]
+    assert len(D.refit([], np.zeros((0, 384)), {"S1": A})[0]) == 0
 
 
 @pytest.fixture
@@ -58,13 +60,13 @@ def service(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "LOCAL", tmp_path / "people.json")
     monkeypatch.setattr(store, "dav", lambda: None)
     monkeypatch.setattr(M, "load_audio", lambda p: np.zeros(M.SR * 4, dtype=np.float32))
-    monkeypatch.setattr(M, "transcribe", lambda wav, ctx, log: ([dict(index=0, start=0.0, end=4.0, text="x")], [[0.0, 1.0, "x"]], {}))
-    monkeypatch.setattr(M, "embed", lambda wav, ivs: np.tile(np.eye(1, 384), (len(ivs), 1)).astype(np.float32))
-    monkeypatch.setattr(D, "fit", lambda us, E, **k: ([0] * len(us), np.eye(1, 384)))
     monkeypatch.setattr(W.GPU, "peak_mb", lambda: 0)
 
-    def run(result):
-        monkeypatch.setattr(D, "assemble", lambda *a: {k: result[k] for k in ("speakers", "segments", "words", "voiceprints")})
+    def run(*turns):
+        """转一遍录音 r，里面依次是这些人在说话。"""
+        chunks, words, embed = talk(*turns)
+        monkeypatch.setattr(M, "transcribe", lambda wav, ctx, log: (chunks, words, {}))
+        monkeypatch.setattr(M, "embed", embed)
         store.add_job("r", ".m4a", b"x", {})
         job = store.claim_next()
         W.run_one(job)
@@ -73,40 +75,56 @@ def service(tmp_path, monkeypatch):
     return run
 
 
-def voice(seed):
-    v = np.random.default_rng(seed).normal(size=384)
-    return (v / np.linalg.norm(v)).tolist()
+def result(jid):
+    return store.load_result(store.get_job(jid))
 
 
 def test_redo_keeps_names_and_hides_the_old_version(service):
-    a, b = voice(1), voice(2)
-    first = service(dict(version(("S1", 0, 60), ("S2", 60, 115)), voiceprints={"S1": a, "S2": b}))
+    first = service((A, 12), (B, 10), (A, 12), (B, 10))
     P.LOCAL.write_text(json.dumps([
-        dict(id="P1", name="甲", members=[dict(recording="r", speaker="S1", seconds=60)]),
-        dict(id="P2", name="乙", members=[dict(recording="r", speaker="S2", seconds=55)])]))
+        dict(id="P1", name="甲", members=[dict(recording="r", speaker="S1", seconds=43)]),
+        dict(id="P2", name="乙", members=[dict(recording="r", speaker="S2", seconds=36)])]))
     before = {v["name"]: v["vec"] for v in P.voices()}
-    again = service(dict(version(("S2", 0, 57), ("S1", 57, 115)), voiceprints={"S2": a, "S1": b}))  # 时长差一点，号对调了
+    again = service((A, 9), (B, 12), (A, 9), (B, 12))  # 这次乙的字更多：按时长编号，两个人就对调了
     assert store.get_job(first)["status"] == "replaced" and store.get_job("r")["id"] == again
     assert [r["name"] for r in P._results()] == ["r"]
-    r = store.load_result(store.get_job(again))
-    assert [P.labels_for("r")[s["speaker"]] for s in r["segments"]] == ["甲", "乙"]
-    after = {v["name"]: v["vec"] for v in P.voices()}
-    assert all(float(before[n] @ after[n]) > 0.99 for n in ("甲", "乙"))
+    r = result(again)
+    assert [P.labels_for("r")[s["speaker"]] for s in r["segments"]] == ["甲", "乙", "甲", "乙"]
+    assert {s["id"]: round(s["seconds"]) for s in r["speakers"]} == {"S1": 32, "S2": 43}
+    assert r["voiceprints"] == result(first)["voiceprints"]  # 声纹原样留着，人表不会因为重转而变
+    assert all(float(before[v["name"]] @ v["vec"]) > 0.999 for v in P.voices())
     P.rebuild()
     assert P.labels_for("r") == {"S1": "甲", "S2": "乙"}
 
 
-def test_people_voices_follow_a_redo(service):
-    """只有一个人、号没变，声纹变了：存着的那份要重算。"""
-    service(dict(version(("S1", 0, 60)), voiceprints={"S1": voice(1)}))
-    P.LOCAL.write_text(json.dumps([dict(id="P1", name="甲", members=[dict(recording="r", speaker="S1", seconds=60)])]))
+def test_someone_left_out_keeps_the_number(service):
+    service((A, 12), (B, 9), (voice(3), 7))
+    r = result(service((A, 12), (voice(3), 7)))  # S2 的那几句这次没写出来
+    assert [s["speaker"] for s in r["segments"]] == ["S1", "S3"] and set(r["voiceprints"]) == {"S1", "S2", "S3"}
+    r = result(service((A, 12), (B, 9), (voice(3), 7)))  # 又写出来了：还是 S2
+    assert [s["speaker"] for s in r["segments"]] == ["S1", "S2", "S3"]
+
+
+def test_a_voice_the_last_version_missed_gets_its_own_number(service):
+    service((A, 12), (B, 9))
+    r = result(service((A, 12), (voice(3), 8), (B, 9)))  # 上一版漏了话，漏的是另一个人的
+    assert [s["speaker"] for s in r["segments"]] == ["S1", "S3", "S2"]
+    r = result(service((A, 12), (voice(4), 3), (B, 9)))  # 只有几句（5 秒）：不另立
+    assert {s["speaker"] for s in r["segments"]} <= {"S1", "S2", "S3"}
+
+
+def test_new_voiceprint_models_mean_starting_over(service, monkeypatch):
+    first = service((A, 12), (B, 10))
+    P.LOCAL.write_text(json.dumps([dict(id="P1", name="甲", members=[dict(recording="r", speaker="S1", seconds=43)])]))
     P.voices()
-    service(dict(version(("S1", 0, 60)), voiceprints={"S1": voice(5)}))
-    assert float(P.voices()[0]["vec"] @ np.array(voice(5))) > 0.99
+    monkeypatch.setattr(W, "VOICEPRINT", ["另一个模型"])
+    again = service((voice(7), 12), (voice(8), 10))  # 换了模型，声纹全变了：旧的不能拿来比
+    assert float(np.array(result(again)["voiceprints"]["S1"]) @ voice(7)) > 0.9 and result(first)
+    assert float(P.voices()[0]["vec"] @ voice(7)) > 0.9  # 开会认人用的那份也跟着重算
 
 
 def test_old_version_stays_readable_while_redoing(service):
-    done = service(version(("S1", 0, 60)))
+    done = service((A, 12))
     j = store.add_job("r", ".m4a", b"x", {})
     assert store.get_job("r")["id"] == done and store.get_job(j["id"])["status"] == "queued"
     store.update(j["id"], status="failed")
